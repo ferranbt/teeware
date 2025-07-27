@@ -12,11 +12,17 @@ members = [
     "crates/tss-client",
     "crates/tss-serde",
     "crates/tss-serde-derive",
+    "crates/pcs-client",
+    "crates/tsm-configfs",
+    "crates/remote-fs-proxy",
 ]
 resolver = "2"
 
 [workspace.dependencies]
 eyre = "0.6"
+tracing = "0.1"
+thiserror = "2.0.10"
 
 tss-serde = { path = "crates/tss-serde" }
 tss-serde-derive = { path = "crates/tss-serde-derive" }
+remote-fs-proxy = { path = "crates/remote-fs-proxy" }

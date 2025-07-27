@@ -1,0 +1,15 @@
+[package]
+name = "pcs-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[dependencies]
+eyre = "0.6"
+reqwest = { version = "0.12", features = ["__rustls"] }
+tokio = { version = "1.39", features = ["full"] }
+x509-parser = "0.17.0"
+urlencoding = "2.1"
