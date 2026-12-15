@@ -5,16 +5,16 @@ use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_FIXED, RSA_PKCS1_2048
 use x509_parser::prelude::{FromDer, GeneralName, ParsedExtension, X509Certificate};
 
 use crate::primitives::algorithms;
-use crate::{Attest, PrimaryKey, Signature, Transport, TssClient};
+use crate::{ensure, Attest, Error, PrimaryKey, Result, Signature, Transport, TssClient};
 
 /// Where a machine runs, for what differs from one infrastructure to another: where its TPM
 /// keeps the attestation key and the key's certificate.
 pub trait Platform {
     /// Loads the machine's attestation key. Its handle is to be flushed when done.
-    fn load_ak<T: Transport>(&self, client: &mut TssClient<T>) -> eyre::Result<PrimaryKey>;
+    fn load_ak<T: Transport>(&self, client: &mut TssClient<T>) -> Result<PrimaryKey>;
 
     /// The certificate the platform issued for the attestation key, DER.
-    fn ak_certificate<T: Transport>(&self, client: &mut TssClient<T>) -> eyre::Result<Vec<u8>>;
+    fn ak_certificate<T: Transport>(&self, client: &mut TssClient<T>) -> Result<Vec<u8>>;
 }
 
 /// A quote by a machine's attestation key, decoded, with what a verifier needs beside it.
@@ -42,7 +42,7 @@ pub fn attest<T: Transport>(
     platform: &impl Platform,
     qualifying_data: &[u8],
     pcrs: &[u32],
-) -> eyre::Result<Attestation> {
+) -> Result<Attestation> {
     let key = platform.load_ak(client)?;
     let quoted = client
         .pcr_read(algorithms::SHA256, pcrs)
@@ -57,7 +57,7 @@ pub fn attest<T: Transport>(
     for (pcr, value) in values {
         let value = value
             .try_into()
-            .map_err(|_| eyre::eyre!("PCR {pcr} is not 32 bytes"))?;
+            .map_err(|_| Error::Decode(format!("PCR {pcr} is not 32 bytes")))?;
         pcrs.push((pcr, value));
     }
     Ok(Attestation {
@@ -75,10 +75,10 @@ impl Attestation {
     /// The attestation key's certificate and those of its issuers up to the platform's root,
     /// DER, in that order. The issuers' are fetched from where each certificate says its
     /// issuer's is: this makes HTTP requests, and blocks.
-    pub fn certificate_chain(&self) -> eyre::Result<Vec<Vec<u8>>> {
+    pub fn certificate_chain(&self) -> Result<Vec<Vec<u8>>> {
         certificate_chain(&self.ak_certificate, |url| {
             let response = reqwest::blocking::get(url)?.error_for_status()?;
-            Ok(response.bytes()?.to_vec())
+            Ok::<_, reqwest::Error>(response.bytes()?.to_vec())
         })
     }
 
@@ -93,25 +93,27 @@ impl Attestation {
     /// What the quote is for (`quote.extra_data`) and which machine it is (what the
     /// certificate says) are for the caller to judge. Both are covered by what is checked
     /// here.
-    pub fn verify(&self, chain: &[Vec<u8>], root: &[u8]) -> eyre::Result<()> {
-        eyre::ensure!(
+    pub fn verify(&self, chain: &[Vec<u8>], root: &[u8]) -> Result<()> {
+        ensure!(
             chain.first() == Some(&self.ak_certificate),
+            Verify,
             "the chain does not start at the attestation key's certificate"
         );
         let key = verify_chain(chain, root)?;
         self.verify_signature(&key)?;
         self.verify_pcrs()?;
         // What was decoded beside the bytes is what the bytes say.
-        eyre::ensure!(
+        ensure!(
             self.quote == Attest::parse(&self.quote_bytes)?,
+            Verify,
             "not the quote that was signed"
         );
         Ok(())
     }
 
     /// The quote's signature, by `key`: a certificate's subject public key.
-    pub fn verify_signature(&self, key: &[u8]) -> eyre::Result<()> {
-        let invalid = |_| eyre::eyre!("the quote is not signed by the attestation key");
+    pub fn verify_signature(&self, key: &[u8]) -> Result<()> {
+        let invalid = |_| Error::Verify("the quote is not signed by the attestation key".into());
         match Signature::parse(&self.signature_bytes)? {
             Signature::Rsassa {
                 hash: algorithms::SHA256,
@@ -125,7 +127,11 @@ impl Attestation {
                 s,
             } => {
                 let (r, s) = (r.0, s.0);
-                eyre::ensure!(r.len() <= 32 && s.len() <= 32, "not a P-256 signature");
+                ensure!(
+                    r.len() <= 32 && s.len() <= 32,
+                    Verify,
+                    "not a P-256 signature"
+                );
                 // Each half as 32 bytes.
                 let mut signature = [0; 64];
                 signature[32 - r.len()..32].copy_from_slice(&r);
@@ -134,26 +140,30 @@ impl Attestation {
                     .verify(&self.quote_bytes, &signature)
                     .map_err(invalid)
             }
-            other => Err(eyre::eyre!("a signature that cannot be checked: {other:?}")),
+            other => Err(Error::Verify(format!(
+                "a signature that cannot be checked: {other:?}"
+            ))),
         }
     }
 
     /// The quote's digest is the hash of the PCR values, and its selection their indices.
-    pub fn verify_pcrs(&self) -> eyre::Result<()> {
+    pub fn verify_pcrs(&self) -> Result<()> {
         let quote = Attest::parse(&self.quote_bytes)?;
         let indices: Vec<u32> = self.pcrs.iter().map(|(pcr, _)| *pcr).collect();
         let selected = match &quote.pcr_selections[..] {
             [selection] if selection.algorithm == algorithms::SHA256 => &selection.pcrs,
-            _ => return Err(eyre::eyre!("the quote is not of one SHA-256 bank")),
+            _ => return Err(Error::Verify("the quote is not of one SHA-256 bank".into())),
         };
-        eyre::ensure!(
+        ensure!(
             *selected == indices,
+            Verify,
             "the quote is of PCRs {selected:?}, not {indices:?}"
         );
         let values: Vec<u8> = self.pcrs.iter().flat_map(|(_, value)| *value).collect();
         let digest = ring::digest::digest(&ring::digest::SHA256, &values);
-        eyre::ensure!(
+        ensure!(
             quote.pcr_digest.0 == digest.as_ref(),
+            Verify,
             "the quote is of other PCR values"
         );
         Ok(())
@@ -162,25 +172,35 @@ impl Attestation {
 
 /// Checks a chain of certificates (DER) up to `root`, and returns the public key the first
 /// one is for.
-pub fn verify_chain(chain: &[Vec<u8>], root: &[u8]) -> eyre::Result<Vec<u8>> {
-    eyre::ensure!(
+pub fn verify_chain(chain: &[Vec<u8>], root: &[u8]) -> Result<Vec<u8>> {
+    ensure!(
         chain.last().map(Vec::as_slice) == Some(root),
+        Certificate,
         "the chain does not end at the platform's root"
     );
     let mut certificates = Vec::new();
     for certificate in chain {
-        certificates.push(X509Certificate::from_der(certificate)?.1);
+        certificates.push(
+            X509Certificate::from_der(certificate)
+                .map_err(Error::certificate)?
+                .1,
+        );
     }
     for (i, certificate) in certificates.iter().enumerate() {
-        eyre::ensure!(
+        ensure!(
             certificate.validity().is_valid(),
+            Certificate,
             "certificate {i} of the chain is not valid today"
         );
         // The last one, the root, signs itself.
         let issuer = certificates.get(i + 1).unwrap_or(certificate);
         certificate
             .verify_signature(Some(issuer.public_key()))
-            .map_err(|_| eyre::eyre!("certificate {i} of the chain is not signed by the next"))?;
+            .map_err(|_| {
+                Error::Certificate(format!(
+                    "certificate {i} of the chain is not signed by the next"
+                ))
+            })?;
     }
     Ok(certificates[0]
         .public_key()
@@ -194,24 +214,25 @@ const LONGEST_CHAIN: usize = 4;
 
 /// The certificate `leaf` and those of its issuers up to a root, DER, in that order: `fetch`
 /// gets each from the address the certificate below it names.
-pub fn certificate_chain(
+pub fn certificate_chain<E: std::fmt::Display>(
     leaf: &[u8],
-    fetch: impl Fn(&str) -> eyre::Result<Vec<u8>>,
-) -> eyre::Result<Vec<Vec<u8>>> {
+    fetch: impl Fn(&str) -> Result<Vec<u8>, E>,
+) -> Result<Vec<Vec<u8>>> {
     let mut chain = vec![leaf.to_vec()];
     while let Some(url) = issuer_url(&chain[chain.len() - 1])? {
-        eyre::ensure!(
+        ensure!(
             chain.len() < LONGEST_CHAIN,
+            Certificate,
             "the certificate chain does not end"
         );
-        chain.push(fetch(&url)?);
+        chain.push(fetch(&url).map_err(Error::certificate)?);
     }
     Ok(chain)
 }
 
 /// Where a certificate says its issuer's certificate is, if it does: a root does not.
-fn issuer_url(certificate: &[u8]) -> eyre::Result<Option<String>> {
-    let (_, certificate) = X509Certificate::from_der(certificate)?;
+fn issuer_url(certificate: &[u8]) -> Result<Option<String>> {
+    let (_, certificate) = X509Certificate::from_der(certificate).map_err(Error::certificate)?;
     for extension in certificate.extensions() {
         if let ParsedExtension::AuthorityInfoAccess(access) = extension.parsed_extension() {
             for description in &access.accessdescs {

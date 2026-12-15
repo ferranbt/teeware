@@ -1607,6 +1607,7 @@ dependencies = [
  "ring",
  "teeware-test-support",
  "teeware-tss-serde",
+ "thiserror 2.0.12",
  "x509-parser",
 ]
 

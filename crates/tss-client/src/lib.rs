@@ -7,6 +7,10 @@
 //! - [`attest`] takes an [`Attestation`] with the attestation key of a [`Platform`], which is
 //!   what differs from one infrastructure to another: `tss-client-gcp` is Google's.
 
+mod error;
+pub(crate) use error::ensure;
+pub use error::{Error, Result};
+
 mod primitives;
 pub use primitives::*;
 

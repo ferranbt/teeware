@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use base64::prelude::*;
 use teeware_test_support::RemoteProxy;
 
-use crate::{Transport, TssClient};
+use crate::{ensure, Error, Result, Transport, TssClient};
 
 /// A TPM device of this machine, such as `/dev/tpmrm0`: one write is a command, one read its
 /// response.
@@ -22,7 +22,7 @@ pub struct DeviceTransport {
 }
 
 impl DeviceTransport {
-    pub fn open(path: impl AsRef<Path>) -> eyre::Result<Self> {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let device = OpenOptions::new().read(true).write(true).open(path)?;
         Ok(Self { device })
     }
@@ -36,7 +36,7 @@ impl Default for DeviceTransport {
 }
 
 impl Transport for DeviceTransport {
-    fn send_command(&mut self, command: &[u8]) -> eyre::Result<Vec<u8>> {
+    fn send_command(&mut self, command: &[u8]) -> Result<Vec<u8>> {
         self.device.write_all(command)?;
         // The largest response a TPM gives (TPM2_MAX_RESPONSE_SIZE).
         let mut response = vec![0; 4096];
@@ -51,14 +51,14 @@ pub struct TcpTransport {
 }
 
 impl TcpTransport {
-    pub fn connect<A: ToSocketAddrs>(addr: A) -> eyre::Result<Self> {
+    pub fn connect<A: ToSocketAddrs>(addr: A) -> Result<Self> {
         Self::reset_platform()?;
 
         let stream = TcpStream::connect(addr)?;
         Ok(Self { stream })
     }
 
-    fn reset_platform() -> eyre::Result<()> {
+    fn reset_platform() -> Result<()> {
         let mut platform_stream = TcpStream::connect("localhost:2322")?;
 
         // Power Off
@@ -91,7 +91,7 @@ impl Default for TcpTransport {
 }
 
 impl Transport for TcpTransport {
-    fn send_command(&mut self, command: &[u8]) -> eyre::Result<Vec<u8>> {
+    fn send_command(&mut self, command: &[u8]) -> Result<Vec<u8>> {
         // 1. Command type: TPM_SEND_COMMAND
         self.stream.write_all(&[0x00, 0x00, 0x00, 0x08])?; // TPM_SEND_COMMAND
 
@@ -155,7 +155,7 @@ impl<T: Transport> Recorder<T> {
 }
 
 impl<T: Transport> Transport for Recorder<T> {
-    fn send_command(&mut self, command: &[u8]) -> eyre::Result<Vec<u8>> {
+    fn send_command(&mut self, command: &[u8]) -> Result<Vec<u8>> {
         let response = self.inner.send_command(command)?;
         self.exchanges.push((command.to_vec(), response.clone()));
         Ok(response)
@@ -169,7 +169,7 @@ pub struct Replay {
 }
 
 impl Replay {
-    pub fn new(transcript: &str) -> eyre::Result<Self> {
+    pub fn new(transcript: &str) -> Result<Self> {
         let mut exchanges = VecDeque::new();
         let mut command = None;
         for line in transcript.lines().map(str::trim).filter(|l| !l.is_empty()) {
@@ -178,10 +178,18 @@ impl Replay {
                 (Some(("< ", bytes)), Some(command)) => {
                     exchanges.push_back((command, unhex(bytes)?))
                 }
-                _ => return Err(eyre::eyre!("not a transcript line here: {line}")),
+                _ => {
+                    return Err(Error::Transport(format!(
+                        "not a transcript line here: {line}"
+                    )))
+                }
             }
         }
-        eyre::ensure!(command.is_none(), "the last command has no response");
+        ensure!(
+            command.is_none(),
+            Transport,
+            "the last command has no response"
+        );
         Ok(Self { exchanges })
     }
 
@@ -192,12 +200,16 @@ impl Replay {
 }
 
 impl Transport for Replay {
-    fn send_command(&mut self, command: &[u8]) -> eyre::Result<Vec<u8>> {
+    fn send_command(&mut self, command: &[u8]) -> Result<Vec<u8>> {
         let Some((expected, response)) = self.exchanges.pop_front() else {
-            eyre::bail!("a command past the end of the transcript: {}", hex(command));
+            return Err(Error::Transport(format!(
+                "a command past the end of the transcript: {}",
+                hex(command)
+            )));
         };
-        eyre::ensure!(
+        ensure!(
             command == expected,
+            Transport,
             "not the recorded command:\n  sent     {}\n  recorded {}",
             hex(command),
             hex(&expected)
@@ -210,11 +222,17 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn unhex(text: &str) -> eyre::Result<Vec<u8>> {
-    eyre::ensure!(text.len() % 2 == 0, "an odd number of hex digits");
+fn unhex(text: &str) -> Result<Vec<u8>> {
+    ensure!(
+        text.len() % 2 == 0,
+        Transport,
+        "an odd number of hex digits"
+    );
     (0..text.len())
         .step_by(2)
-        .map(|i| Ok(u8::from_str_radix(text.get(i..i + 2).unwrap_or("?"), 16)?))
+        .map(|i| {
+            u8::from_str_radix(text.get(i..i + 2).unwrap_or("?"), 16).map_err(Error::transport)
+        })
         .collect()
 }
 
@@ -225,26 +243,36 @@ pub struct SshTransport {
 }
 
 impl SshTransport {
-    pub fn connect(host: &str) -> eyre::Result<Self> {
+    pub fn connect(host: &str) -> Result<Self> {
         let shell = RemoteProxy::new(host)?;
         // One handle for the whole session: a key loaded by one command is there for the next,
         // and the kernel frees what is left when the session ends.
         let opened = shell.execute_command("exec 3<>/dev/tpmrm0 && echo opened")?;
-        eyre::ensure!(opened == "opened", "cannot open /dev/tpmrm0 on {host}");
+        ensure!(
+            opened == "opened",
+            Transport,
+            "cannot open /dev/tpmrm0 on {host}"
+        );
         Ok(Self { shell })
     }
 }
 
 impl Transport for SshTransport {
-    fn send_command(&mut self, command: &[u8]) -> eyre::Result<Vec<u8>> {
+    fn send_command(&mut self, command: &[u8]) -> Result<Vec<u8>> {
         // One write is a command, one read its response: `dd` does each in one piece.
         let response = self.shell.execute_command(&format!(
             "echo {} | base64 -d | dd bs=4096 iflag=fullblock status=none >&3; \
              dd bs=4096 count=1 status=none <&3 | base64 -w 0; echo",
             BASE64_STANDARD.encode(command)
         ))?;
-        let response = BASE64_STANDARD.decode(response.trim())?;
-        eyre::ensure!(!response.is_empty(), "the remote TPM did not answer");
+        let response = BASE64_STANDARD
+            .decode(response.trim())
+            .map_err(Error::transport)?;
+        ensure!(
+            !response.is_empty(),
+            Transport,
+            "the remote TPM did not answer"
+        );
         Ok(response)
     }
 }
@@ -269,7 +297,7 @@ macro_rules! new_test_tss_client {
 /// With `TEEWARE_TEE=user@host` its TPM is that machine's, over SSH, and what it answered is
 /// written to `tpm.txt` in `dir` when the client is dropped. Without it the client replays
 /// that file, and must send exactly the commands that were recorded.
-pub fn new_test_tss_client(dir: &str) -> eyre::Result<TssClient<Fixture>> {
+pub fn new_test_tss_client(dir: &str) -> Result<TssClient<Fixture>> {
     let transcript = Path::new(dir).join("tpm.txt");
     Ok(TssClient::new(match teeware_test_support::test_tee() {
         Some(host) => Fixture::Record(Recorder::new(SshTransport::connect(&host)?), transcript),
@@ -278,7 +306,7 @@ pub fn new_test_tss_client(dir: &str) -> eyre::Result<TssClient<Fixture>> {
 }
 
 impl Transport for Fixture {
-    fn send_command(&mut self, command: &[u8]) -> eyre::Result<Vec<u8>> {
+    fn send_command(&mut self, command: &[u8]) -> Result<Vec<u8>> {
         match self {
             Self::Replay(replay) => replay.send_command(command),
             Self::Record(recorder, _) => recorder.send_command(command),

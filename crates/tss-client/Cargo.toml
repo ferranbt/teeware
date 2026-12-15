@@ -10,10 +10,13 @@ repository.workspace = true
 exclude = ["testdata"]
 
 [dependencies]
-eyre.workspace = true
+thiserror.workspace = true
 teeware-tss-serde.workspace = true
 teeware-test-support.workspace = true
 base64 = "0.22.1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 ring = "0.17"
 x509-parser = { version = "0.17.0", features = ["verify"] }
+
+[dev-dependencies]
+eyre.workspace = true
