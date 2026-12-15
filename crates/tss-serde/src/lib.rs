@@ -193,6 +193,62 @@ impl<const N: usize> TssDeserialize for [u8; N] {
     }
 }
 
+impl TssSerialize for () {
+    fn to_tss_bytes(&self) -> Vec<u8> {
+        Vec::new()
+    }
+}
+
+/// A sized buffer (`TPM2B`): a 16-bit size and that many bytes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Tpm2b(pub Vec<u8>);
+
+impl From<&[u8]> for Tpm2b {
+    fn from(bytes: &[u8]) -> Self {
+        Self(bytes.to_vec())
+    }
+}
+
+impl TssSerialize for Tpm2b {
+    fn to_tss_bytes(&self) -> Vec<u8> {
+        [&(self.0.len() as u16).to_be_bytes()[..], &self.0].concat()
+    }
+}
+
+impl TssDeserialize for Tpm2b {
+    fn from_tss_reader(reader: &mut TssReader) -> Result<Self, TssError> {
+        let size = u16::from_tss_reader(reader)? as usize;
+        reader.read_bytes(size).map(Self)
+    }
+}
+
+/// A sized structure (a `TPM2B` around `T`): a 16-bit size and `T` encoded in that many bytes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Tpm2bOf<T>(pub T);
+
+impl<T: TssSerialize> TssSerialize for Tpm2bOf<T> {
+    fn to_tss_bytes(&self) -> Vec<u8> {
+        Tpm2b(self.0.to_tss_bytes()).to_tss_bytes()
+    }
+}
+
+impl<T: TssDeserialize> TssDeserialize for Tpm2bOf<T> {
+    fn from_tss_reader(reader: &mut TssReader) -> Result<Self, TssError> {
+        T::from_tss_bytes(&Tpm2b::from_tss_reader(reader)?.0).map(Self)
+    }
+}
+
+/// A counted list (`TPML`): a 32-bit count and that many items.
+impl<T: TssSerialize> TssSerialize for Vec<T> {
+    fn to_tss_bytes(&self) -> Vec<u8> {
+        let mut buffer = (self.len() as u32).to_be_bytes().to_vec();
+        for item in self {
+            buffer.extend_from_slice(&item.to_tss_bytes());
+        }
+        buffer
+    }
+}
+
 impl<T> TssDeserialize for Vec<T>
 where
     T: TssDeserialize,

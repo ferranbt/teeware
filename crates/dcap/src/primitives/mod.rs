@@ -1,2 +1,2 @@
-mod identity;
-mod tcb_info;
+pub(crate) mod identity;
+pub(crate) mod tcb_info;

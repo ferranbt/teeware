@@ -1,0 +1,353 @@
+use base64::prelude::*;
+use reqwest_middleware::reqwest::{Client, Request, Response};
+use reqwest_middleware::{ClientBuilder, ClientWithMiddleware, Middleware, Next};
+use std::{
+    io::{BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::Mutex,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use thiserror::Error;
+use tracing::debug;
+
+#[derive(Error, Debug)]
+pub enum ProxyError {
+    #[error("SSH command failed: {0}")]
+    SshCommand(String),
+
+    #[error("IO error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("Remote command failed with exit code {code}: {stderr}")]
+    RemoteCommand { code: i32, stderr: String },
+
+    #[error("Connection failed: {0}")]
+    Connection(String),
+
+    #[error("Sudo session failed: {0}")]
+    Sudo(String),
+}
+
+pub type Result<T> = std::result::Result<T, ProxyError>;
+
+/// The machine the tests run against, `user@host`, when they are to: `TEEWARE_TEE`. Without
+/// it they replay what was recorded there.
+pub fn test_tee() -> Option<String> {
+    std::env::var("TEEWARE_TEE").ok()
+}
+
+/// The folder of the fixtures of the test this is called in: `testdata/<the test's name>` of
+/// the crate the test is in.
+#[macro_export]
+macro_rules! testdata_dir {
+    () => {{
+        fn here() {}
+        // The compiler's name of `here`: the path of the test function, then `::here`.
+        let path = std::any::type_name_of_val(&here).trim_end_matches("::here");
+        let name = path.trim_end_matches("::{{closure}}").rsplit("::").next();
+        format!("{}/testdata/{}", env!("CARGO_MANIFEST_DIR"), name.unwrap())
+    }};
+}
+
+pub struct RemoteProxy {
+    host: String,
+    ssh_session: Mutex<Option<Child>>,
+}
+
+impl RemoteProxy {
+    pub fn new(host: &str) -> Result<Self> {
+        let proxy = Self {
+            host: host.to_string(),
+            ssh_session: Mutex::new(None),
+        };
+
+        // Establish the SSH session
+        proxy.establish_session()?;
+
+        Ok(proxy)
+    }
+
+    /// Establish persistent SSH session with sudo
+    fn establish_session(&self) -> Result<()> {
+        debug!("Establishing SSH session to {}", self.host);
+
+        let child = Command::new("ssh")
+            .arg("-o")
+            .arg("StrictHostKeyChecking=no")
+            .arg("-o")
+            .arg("ServerAliveInterval=60")
+            .arg("-o")
+            .arg("ServerAliveCountMax=3")
+            .arg(&self.host)
+            .arg("sudo")
+            .arg("-n")
+            .arg("bash")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+
+        let mut session_guard = self.ssh_session.lock().unwrap();
+        *session_guard = Some(child);
+
+        debug!("SSH session established");
+        Ok(())
+    }
+
+    /// Execute a command in the persistent SSH session
+    pub fn execute_command(&self, command: &str) -> Result<String> {
+        debug!("Executing: {}", command);
+
+        let mut session_guard = self.ssh_session.lock().unwrap();
+        let session = session_guard
+            .as_mut()
+            .ok_or_else(|| ProxyError::Connection("SSH session not established".to_string()))?;
+
+        let stdin = session
+            .stdin
+            .as_mut()
+            .ok_or_else(|| ProxyError::Connection("SSH session stdin not available".to_string()))?;
+
+        // Send command with a unique marker for output parsing
+        let marker = format!("COMMAND_END_{}", rand::random::<u32>());
+        let full_command = format!("{}\necho '{}'\n", command, marker);
+
+        debug!("Sending command: {}", full_command);
+
+        stdin.write_all(full_command.as_bytes())?;
+        stdin.flush()?;
+
+        // Read output until we see our marker
+        let stdout = session.stdout.as_mut().ok_or_else(|| {
+            ProxyError::Connection("SSH session stdout not available".to_string())
+        })?;
+
+        let mut reader = BufReader::new(stdout);
+        let mut output = String::new();
+        let mut line = String::new();
+
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 {
+                return Err(ProxyError::Connection("the SSH session ended".to_string()));
+            }
+
+            if line.trim() == marker {
+                break;
+            }
+
+            output.push_str(&line);
+        }
+
+        // Remove the last newline if present
+        if output.ends_with('\n') {
+            output.pop();
+        }
+
+        Ok(output)
+    }
+
+    /// Create a directory
+    pub fn mkdir<P: AsRef<Path>>(&self, path: P) -> Result<()> {
+        let path_str = path.as_ref().to_string_lossy();
+        let command = format!("mkdir -p '{}'", path_str);
+
+        self.execute_command(&command)?;
+        debug!("Created directory: {}", path_str);
+        Ok(())
+    }
+
+    /// Write data to a file
+    pub fn write<P: AsRef<Path>, C: AsRef<[u8]>>(&self, path: P, data: C) -> Result<()> {
+        let path_str = path.as_ref().to_string_lossy();
+
+        // Use base64 encoding to safely transport binary data
+        let data_b64 = BASE64_STANDARD.encode(data);
+        let command = format!("echo '{}' | base64 -d > '{}'", data_b64, path_str);
+
+        self.execute_command(&command)?;
+        debug!("Wrote bytes to: {}", path_str);
+        Ok(())
+    }
+
+    /// Read data from a file
+    pub fn read<P: AsRef<Path>>(&self, path: P) -> Result<Vec<u8>> {
+        let path_str = path.as_ref().to_string_lossy();
+
+        let command = format!("cat '{}' | base64 -w 0; echo", path_str);
+        let output = self.execute_command(&command)?;
+
+        // Decode base64 response
+        let data = BASE64_STANDARD
+            .decode(output.trim())
+            .map_err(|e| ProxyError::SshCommand(format!("base64 decode failed: {}", e)))?;
+
+        debug!("Read {} bytes from: {}", data.len(), path_str);
+        Ok(data)
+    }
+
+    /// Remove a file or directory
+    pub fn remove<P: AsRef<Path>>(&self, path: P) -> Result<()> {
+        let path_str = path.as_ref().to_string_lossy();
+        let command = format!("rm -rf '{}'", path_str);
+
+        self.execute_command(&command)?;
+        debug!("Removed: {}", path_str);
+
+        Ok(())
+    }
+}
+
+impl Drop for RemoteProxy {
+    fn drop(&mut self) {
+        // Clean up SSH session
+        if let Ok(mut session_guard) = self.ssh_session.try_lock() {
+            if let Some(mut child) = session_guard.take() {
+                let _ = child.kill();
+                debug!("SSH session terminated");
+            }
+        }
+    }
+}
+
+/// The middleware of [`new_test_http_client`]: answers requests from a folder, or lets them
+/// through and writes each answer there. An answer is two files named after its URL: the
+/// body, and `.headers`, a line each.
+struct HttpFixture {
+    dir: PathBuf,
+    record: bool,
+}
+
+#[async_trait::async_trait]
+impl Middleware for HttpFixture {
+    async fn handle(
+        &self,
+        request: Request,
+        extensions: &mut http::Extensions,
+        next: Next<'_>,
+    ) -> reqwest_middleware::Result<Response> {
+        let url = request.url().as_str();
+        let name: String = url
+            .split_once("://")
+            .map_or(url, |(_, rest)| rest)
+            .chars()
+            .map(|c| match c {
+                c if c.is_ascii_alphanumeric() || ".=-".contains(c) => c,
+                _ => '_',
+            })
+            .collect();
+        let (body, headers) = (self.dir.join(&name), self.dir.join(name + ".headers"));
+        let io = reqwest_middleware::Error::middleware::<std::io::Error>;
+        if self.record {
+            let response = next.run(request, extensions).await?.error_for_status()?;
+            let lines: String = response
+                .headers()
+                .iter()
+                .map(|(name, value)| format!("{name}: {}\n", value.to_str().unwrap_or_default()))
+                .collect();
+            std::fs::create_dir_all(&self.dir).map_err(io)?;
+            std::fs::write(&headers, lines).map_err(io)?;
+            std::fs::write(&body, response.bytes().await?).map_err(io)?;
+        }
+        let mut response = http::Response::builder();
+        let headers = std::fs::read_to_string(headers).map_err(io)?;
+        for (name, value) in headers.lines().filter_map(|line| line.split_once(": ")) {
+            response = response.header(name, value);
+        }
+        let body = std::fs::read(body).map_err(io)?;
+        let response = response.body(body);
+        Ok(response
+            .map_err(reqwest_middleware::Error::middleware)?
+            .into())
+    }
+}
+
+/// The time of a test whose fixture is the folder `dir`: what the test checks dates against.
+///
+/// With [`test_tee`] it is now, written to `recorded-at.txt` in `dir`. Without it, it is
+/// what was written: when the test's fixture was recorded.
+pub fn test_now(dir: &str) -> std::io::Result<SystemTime> {
+    let recorded = Path::new(dir).join("recorded-at.txt");
+    if test_tee().is_some() {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(&recorded, format!("{}\n", now.as_secs()))?;
+    }
+    let seconds = std::fs::read_to_string(recorded)?.trim().parse();
+    Ok(UNIX_EPOCH + Duration::from_secs(seconds.map_err(std::io::Error::other)?))
+}
+
+/// An HTTP client for a test whose fixture is the folder `dir`.
+///
+/// With [`test_tee`] it is over the network, and every answer is written to `dir`. Without
+/// it the client answers from those, and makes no request.
+pub fn new_test_http_client(dir: &str) -> ClientWithMiddleware {
+    let fixture = HttpFixture {
+        dir: dir.into(),
+        record: test_tee().is_some(),
+    };
+    ClientBuilder::new(Client::new()).with(fixture).build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::env;
+
+    // Helper to get test host from environment
+    fn get_test_host() -> Option<String> {
+        env::var("TEST_SSH_HOST").ok()
+    }
+
+    // Skip tests if no test host is configured
+    macro_rules! skip_without_host {
+    ($host:expr) => {
+        match $host {
+            Some(host) => host,
+            None => {
+                println!("Skipping test - set TEST_SSH_HOST environment variable to run integration tests");
+                return Ok(());
+            }
+        }
+    };
+}
+
+    #[test]
+    fn test_basic_file_operations() -> eyre::Result<()> {
+        let host = skip_without_host!(get_test_host());
+        let proxy = RemoteProxy::new(&host)?;
+
+        // Test directory creation
+        proxy.mkdir("/tmp/proxy-test")?;
+
+        // Test file write
+        let test_data = b"Hello, world!";
+        proxy.write("/tmp/proxy-test/test.txt", test_data)?;
+
+        // Test file read
+        let read_data = proxy.read("/tmp/proxy-test/test.txt")?;
+        assert_eq!(read_data, test_data);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_binary_data() -> eyre::Result<()> {
+        let host = skip_without_host!(get_test_host());
+        let proxy = RemoteProxy::new(&host)?;
+
+        // Test with binary data (including null bytes)
+        let binary_data = vec![0x00, 0x01, 0x02, 0xFF, 0xFE, 0xFD];
+
+        proxy.mkdir("/tmp/proxy-binary-test")?;
+        proxy.write("/tmp/proxy-binary-test/binary.dat", &binary_data)?;
+
+        let read_data = proxy.read("/tmp/proxy-binary-test/binary.dat")?;
+        assert_eq!(read_data, binary_data);
+
+        proxy.remove("/tmp/proxy-binary-test")?;
+
+        Ok(())
+    }
+}

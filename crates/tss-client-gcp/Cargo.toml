@@ -1,0 +1,18 @@
+[package]
+name = "tss-client-gcp"
+description = "What is specific to Google Compute Engine's vTPM"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[dependencies]
+eyre.workspace = true
+tss-client = { path = "../tss-client" }
+x509-parser = "0.17.0"
+
+[dev-dependencies]
+test-support.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread"] }

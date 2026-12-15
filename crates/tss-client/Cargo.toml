@@ -10,3 +10,8 @@ repository.workspace = true
 [dependencies]
 eyre.workspace = true
 tss-serde.workspace = true
+test-support.workspace = true
+base64 = "0.22.1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+ring = "0.17"
+x509-parser = { version = "0.17.0", features = ["verify"] }

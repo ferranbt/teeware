@@ -11,4 +11,4 @@ repository.workspace = true
 rand = "0.8"
 
 eyre.workspace = true
-remote-fs-proxy.workspace = true
+test-support.workspace = true

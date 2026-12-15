@@ -1,0 +1,18 @@
+[package]
+name = "test-support"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[dependencies]
+eyre.workspace = true
+rand = "0.9.1"
+base64 = "0.22.1"
+thiserror.workspace = true
+tracing.workspace = true
+reqwest-middleware = { version = "0.4", default-features = false }
+async-trait = "0.1"
+http = "1"

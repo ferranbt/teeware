@@ -1,17 +1,17 @@
 //! Simple TSM ConfigFS interface
 //!
-//! ```rust
+//! ```no_run
 //! use tsm_configfs::TsmClient;
 //!
 //! let tsm = TsmClient::new().unwrap();
-//! let report = tsm.get_report().unwrap();
+//! let report = tsm.get_report([0; 64]).unwrap();
 //! println!("Report: {} bytes", report.len());
 //! ```
 
 use rand::Rng;
-use remote_fs_proxy::RemoteProxy;
 use std::fs;
 use std::path::{Path, PathBuf};
+use test_support::RemoteProxy;
 
 const TSM_BASE_PATH: &str = "/sys/kernel/config/tsm/report";
 
@@ -92,6 +92,61 @@ impl Fs for RemoteFs {
     }
 }
 
+/// The files of a test: those of another machine, which are recorded, or the recording.
+pub struct FixtureFs {
+    dir: PathBuf,
+    remote: Option<RemoteFs>,
+}
+
+impl FixtureFs {
+    /// The recording of the file at `path`: by its name alone, since each session has a folder
+    /// of its own.
+    fn recorded<P: AsRef<Path>>(&self, path: P) -> PathBuf {
+        self.dir.join(path.as_ref().file_name().unwrap_or_default())
+    }
+}
+
+impl Fs for FixtureFs {
+    fn mkdir<P: AsRef<Path>>(&self, path: P) -> Result<()> {
+        self.remote.as_ref().map_or(Ok(()), |fs| fs.mkdir(path))
+    }
+
+    fn read<P: AsRef<Path>>(&self, path: P) -> Result<Vec<u8>> {
+        let Some(remote) = &self.remote else {
+            return Ok(fs::read(self.recorded(path))?);
+        };
+        let data = remote.read(&path)?;
+        fs::create_dir_all(&self.dir)?;
+        fs::write(self.recorded(path), &data)?;
+        Ok(data)
+    }
+
+    fn write<P: AsRef<Path>, C: AsRef<[u8]>>(&self, path: P, data: C) -> Result<()> {
+        self.remote
+            .as_ref()
+            .map_or(Ok(()), |fs| fs.write(path, data))
+    }
+
+    fn remove<P: AsRef<Path>>(&self, path: P) -> Result<()> {
+        self.remote.as_ref().map_or(Ok(()), |fs| fs.remove(path))
+    }
+}
+
+/// A client for a test whose fixture is the folder `dir`.
+///
+/// With `TEEWARE_TEE=user@host` it asks that machine's kernel, over SSH, and every file it
+/// reads is written to `dir`. Without it the client reads those.
+pub fn new_test_tsm_client(dir: &str) -> Result<TsmClient<FixtureFs>> {
+    let remote = match test_support::test_tee() {
+        Some(host) => Some(RemoteFs::new(&host)?),
+        None => None,
+    };
+    TsmClient::new_with_fs(FixtureFs {
+        dir: dir.into(),
+        remote,
+    })
+}
+
 pub trait Fs {
     fn mkdir<P: AsRef<Path>>(&self, path: P) -> Result<()>;
     fn read<P: AsRef<Path>>(&self, path: P) -> Result<Vec<u8>>;
@@ -166,35 +221,16 @@ impl<F: Fs> Drop for TsmClient<F> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use remote_fs_proxy::RemoteProxy;
 
-    macro_rules! test_client {
-        () => {
-            match std::env::var("TSM_TEST_HOST") {
-                Ok(host) => {
-                    let proxy = RemoteProxy::new(&host)?;
-                    let fs = RemoteFs { proxy };
-                    TsmClient::new_with_fs(fs)?
-                }
-                Err(_) => {
-                    eprintln!("Skipping test: TSM_TEST_HOST environment variable not set");
-                    return Ok(());
-                }
-            }
-        };
-    }
+    // This runs on a Confidential VM (TDX): see the README.
 
     #[test]
-    fn tsm_get_report() -> eyre::Result<()> {
-        let client = test_client!();
-
-        let provider = client.get_provider()?;
-        assert_eq!(provider, "tdx_guest");
-
-        let data = [0; 64];
-        let report = client.get_report(data)?;
-        assert_eq!(report.len(), 8000);
-
+    fn a_report_is_taken() -> eyre::Result<()> {
+        let client = new_test_tsm_client(&test_support::testdata_dir!())?;
+        assert_eq!(client.get_provider()?, "tdx_guest");
+        let report = client.get_report([0x42; 64])?;
+        // The report holds what it was asked for.
+        assert!(report.windows(64).any(|window| window == [0x42; 64]));
         Ok(())
     }
 }
