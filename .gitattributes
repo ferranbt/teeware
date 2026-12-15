@@ -1,0 +1,2 @@
+crates/measure/testdata/**/teeware.efi filter=lfs diff=lfs merge=lfs -text
+crates/measure/testdata/**/kernel.efi-* filter=lfs diff=lfs merge=lfs -text

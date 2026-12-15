@@ -9,8 +9,8 @@
 //!
 //! [`efi_variable`], [`gpt`], [`efi_binary`], [`uki`] and [`kernel_command_line`] go the other
 //! way: from what a machine will boot with, they give what will be hashed, before it boots.
-//! [`Register`] puts those together into the value of a register, and [`gcp`] does it for
-//! the registers of Google's firmware.
+//! [`Register`] puts those together into the value of a register, and [`gcp_tdx`], [`gcp_sev_snp`],
+//! [`azure_sev_snp`] and [`azure_tdx`] do it for the registers of a cloud's firmware.
 
 use std::collections::BTreeMap;
 
@@ -346,8 +346,8 @@ pub fn kernel_command_line(command_line: &str) -> Vec<u8> {
 ///
 /// `disk` is the start of the disk, as [`gpt`] takes it, and `image` the unified kernel
 /// image the firmware starts.
-pub mod gcp {
-    use super::{algorithms, efi_binary, gpt, uki, Error, Register};
+pub mod gcp_tdx {
+    use super::{algorithms, efi_binary, gpt, kernel, Error, Register};
 
     /// PCR 2 of the vTPM.
     pub fn pcr2(disk: &[u8], image: &[u8]) -> Result<Vec<u8>, Error> {
@@ -370,18 +370,104 @@ pub mod gcp {
     /// The separator, the partition table, the image, and the kernel in it, which
     /// systemd-stub starts as an EFI binary of its own.
     fn boot(register: &mut Register, disk: &[u8], image: &[u8]) -> Result<(), Error> {
-        let sections = uki(image)?;
-        let [name, kernel, ..] = &sections[..] else {
-            return Err(Error::NotAnEfiBinary("kernel"));
-        };
-        if name != b".linux\0" {
-            return Err(Error::NotAnEfiBinary("kernel"));
-        }
         register.measure(&[0; 4]);
         register.measure(&gpt(disk)?);
         register.measure(&efi_binary(image)?);
-        register.measure(&efi_binary(kernel)?);
+        register.measure(&efi_binary(&kernel(image)?)?);
         Ok(())
+    }
+}
+
+/// What Google's firmware extends on a Confidential VM (SEV-SNP) that boots a unified kernel
+/// image straight from its disk, without shim or GRUB: into the PCRs the specification says.
+pub mod gcp_sev_snp {
+    use super::{algorithms, efi_binary, gpt, kernel, Error, Register};
+
+    /// PCR 4 of the vTPM: what is started. `image` is the unified kernel image.
+    pub fn pcr4(image: &[u8]) -> Result<Vec<u8>, Error> {
+        let mut register = Register::new(algorithms::SHA256);
+        register.measure(b"Calling EFI Application from Boot Option");
+        register.measure(&[0; 4]);
+        register.measure(&efi_binary(image)?);
+        register.measure(&efi_binary(&kernel(image)?)?);
+        Ok(register.value().to_vec())
+    }
+
+    /// PCR 5 of the vTPM: the partition table, and the machine handed over. `disk` is the
+    /// start of the disk, as [`gpt`] takes it.
+    pub fn pcr5(disk: &[u8]) -> Result<Vec<u8>, Error> {
+        let mut register = Register::new(algorithms::SHA256);
+        register.measure(&[0; 4]);
+        register.measure(&gpt(disk)?);
+        register.measure(b"Exit Boot Services Invocation");
+        register.measure(b"Exit Boot Services Returned with Success");
+        Ok(register.value().to_vec())
+    }
+}
+
+/// What Azure's firmware extends on a confidential VM (SEV-SNP) of Ubuntu's image, where
+/// shim starts a unified kernel image: into the PCRs the specification says.
+pub mod azure_sev_snp {
+    use super::{algorithms, efi_binary, gpt, Error, Register};
+
+    /// PCR 4 of the vTPM: what is started. `shim` is the first loader, and `image` the
+    /// unified kernel image it starts.
+    pub fn pcr4(shim: &[u8], image: &[u8]) -> Result<Vec<u8>, Error> {
+        let mut register = Register::new(algorithms::SHA256);
+        register.measure(b"Calling EFI Application from Boot Option");
+        register.measure(&[0; 4]);
+        register.measure(&efi_binary(shim)?);
+        register.measure(&efi_binary(image)?);
+        Ok(register.value().to_vec())
+    }
+
+    /// PCR 5 of the vTPM: the partition table, and the machine handed over. `disk` is the
+    /// start of the disk, as [`gpt`](super::gpt) takes it.
+    pub fn pcr5(disk: &[u8]) -> Result<Vec<u8>, Error> {
+        let mut register = Register::new(algorithms::SHA256);
+        register.measure(&[0; 4]);
+        register.measure(&gpt(disk)?);
+        register.measure(b"Exit Boot Services Invocation");
+        register.measure(b"Exit Boot Services Returned with Success");
+        Ok(register.value().to_vec())
+    }
+}
+
+/// What Azure's firmware extends on a confidential VM (TDX) of Ubuntu's image, where shim
+/// starts a unified kernel image: into the PCRs the specification says. The guest has no
+/// event log of the trust domain, nor RTMRs of its own to read.
+pub mod azure_tdx {
+    use super::{algorithms, efi_binary, gpt, Error, Register};
+
+    /// PCR 4 of the vTPM: what is started. `shim` is the first loader, and `image` the
+    /// unified kernel image it starts.
+    pub fn pcr4(shim: &[u8], image: &[u8]) -> Result<Vec<u8>, Error> {
+        let mut register = Register::new(algorithms::SHA256);
+        register.measure(b"Calling EFI Application from Boot Option");
+        register.measure(&[0; 4]);
+        register.measure(&efi_binary(shim)?);
+        register.measure(&efi_binary(image)?);
+        Ok(register.value().to_vec())
+    }
+
+    /// PCR 5 of the vTPM: the partition table, and the machine handed over. `disk` is the
+    /// start of the disk, as [`gpt`](super::gpt) takes it.
+    pub fn pcr5(disk: &[u8]) -> Result<Vec<u8>, Error> {
+        let mut register = Register::new(algorithms::SHA256);
+        register.measure(&[0; 4]);
+        register.measure(&gpt(disk)?);
+        register.measure(b"Exit Boot Services Invocation");
+        register.measure(b"Exit Boot Services Returned with Success");
+        Ok(register.value().to_vec())
+    }
+}
+
+/// The kernel in the unified kernel image `image`, which systemd-stub starts as an EFI
+/// binary of its own: its `.linux` section.
+fn kernel(image: &[u8]) -> Result<Vec<u8>, Error> {
+    match &uki(image)?[..] {
+        [name, kernel, ..] if name == b".linux\0" => Ok(kernel.clone()),
+        _ => Err(Error::NotAnEfiBinary("kernel")),
     }
 }
 
@@ -535,8 +621,10 @@ mod tests {
         // Recorded on a second boot: the first one grows the disk after the firmware measured it.
         let disk = test_file_start(&dir, "/dev/nvme0n1", 34 * 512)?;
 
-        // Google's firmware extends it into PCR 2.
-        assert!(measured(&log, 2, &gpt(&disk)?));
+        // Into which PCR is the firmware's: 5 by the specification, 2 in a trust domain of
+        // Google's.
+        let table = gpt(&disk)?;
+        assert!([2, 5].iter().any(|pcr| measured(&log, *pcr, &table)));
 
         assert_eq!(
             gpt(&disk[..1024]),
@@ -553,8 +641,10 @@ mod tests {
         // The image the VM of the tests boots from: see the Terraform file.
         let image = test_file(&dir, "/boot/efi/EFI/Linux/teeware.efi")?;
 
-        // Google's firmware extends what it starts into PCR 2.
-        assert!(measured(&log, 2, &efi_binary(&image)?));
+        // What is started goes into the PCR the firmware has for it: 4 by the specification,
+        // 2 in a trust domain of Google's.
+        let started = |hashed: &[u8]| [2, 4].iter().any(|pcr| measured(&log, *pcr, hashed));
+        assert!(started(&efi_binary(&image)?));
 
         // PCR 11 is all systemd-stub's while the firmware runs.
         let sections = uki(&image)?;
@@ -567,20 +657,98 @@ mod tests {
 
         // The kernel in it, which the stub starts, and the command line in it, which the stub
         // starts the kernel with: `.linux` and `.cmdline` are the first and third sections.
-        assert!(measured(&log, 2, &efi_binary(&sections[1])?));
+        assert!(started(&efi_binary(&sections[1])?));
         let command_line = std::str::from_utf8(&sections[5])?;
         assert!(measured(&log, 9, &kernel_command_line(command_line)));
 
-        // The registers that Google's firmware has all to itself.
-        let disk = test_file_start(&dir, "/dev/nvme0n1", 34 * 512)?;
-        let pcrs = new_test_tss_client(&dir)?.pcr_read(algorithms::SHA256, &[2])?;
-        assert_eq!(pcrs, [(2, gcp::pcr2(&disk, &image)?)]);
-        let quote = teeware_tsm_configfs::new_test_tsm_client(&dir)?.get_report([0x42; 64])?;
-        let rtmrs = teeware_dcap::Quote::parse(&quote)?.report.rtmrs;
-        assert_eq!(rtmrs[1][..], gcp::rtmr1(&disk, &image)?);
-
         assert!(efi_binary(&image[..image.len() / 2]).is_err());
         assert!(efi_binary(&image[2..]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn the_registers_of_googles_tdx_firmware_are_predicted() -> eyre::Result<()> {
+        let dir = testdata_dir!("gcp-tdx");
+        let image = test_file(&dir, "/boot/efi/EFI/Linux/teeware.efi")?;
+        let disk = test_file_start(&dir, "/dev/nvme0n1", 34 * 512)?;
+        let pcrs = new_test_tss_client(&dir)?.pcr_read(algorithms::SHA256, &[2])?;
+        assert_eq!(pcrs, [(2, gcp_tdx::pcr2(&disk, &image)?)]);
+        let quote = teeware_tsm_configfs::new_test_tsm_client(&dir)?.get_report([0x42; 64])?;
+        let rtmrs = teeware_dcap::Quote::parse(&quote)?.report.rtmrs;
+        assert_eq!(rtmrs[1][..], gcp_tdx::rtmr1(&disk, &image)?);
+        Ok(())
+    }
+
+    #[test]
+    fn the_registers_of_googles_sev_snp_firmware_are_predicted() -> eyre::Result<()> {
+        let dir = testdata_dir!("gcp-sev-snp");
+        let image = test_file(&dir, "/boot/efi/EFI/Linux/teeware.efi")?;
+        let disk = test_file_start(&dir, "/dev/nvme0n1", 34 * 512)?;
+        let pcrs = new_test_tss_client(&dir)?.pcr_read(algorithms::SHA256, &[4, 5])?;
+        assert_eq!(
+            pcrs,
+            [
+                (4, gcp_sev_snp::pcr4(&image)?),
+                (5, gcp_sev_snp::pcr5(&disk)?)
+            ]
+        );
+        Ok(())
+    }
+
+    /// The unified kernel image of Ubuntu's image for confidential VMs on Azure.
+    const AZURE_IMAGE: &str = "/boot/efi/EFI/ubuntu/kernel.efi-7.0.0-1023-azure-fde";
+
+    #[test]
+    fn the_registers_of_azures_sev_snp_firmware_are_predicted() -> eyre::Result<()> {
+        let dir = testdata_dir!("azure-sev-snp");
+        // Recorded on a second boot: the first one grows the disk after the firmware measured it.
+        let disk = test_file_start(&dir, "/dev/sda", 34 * 512)?;
+        let shim = test_file(&dir, "/boot/efi/EFI/ubuntu/shimx64.efi")?;
+        let image = test_file(&dir, AZURE_IMAGE)?;
+        let pcrs = new_test_tss_client(&dir)?.pcr_read(algorithms::SHA256, &[4, 5])?;
+        assert_eq!(
+            pcrs,
+            [
+                (4, azure_sev_snp::pcr4(&shim, &image)?),
+                (5, azure_sev_snp::pcr5(&disk)?)
+            ]
+        );
+
+        // PCR 11 is all systemd-stub's while the firmware runs.
+        let log = EventLog::parse(&test_file(&dir, TPM_LOG)?)?;
+        let mut pcr11 = Register::new(algorithms::SHA256);
+        for hashed in uki(&image)? {
+            pcr11.measure(&hashed);
+        }
+        let replayed = log.replay(algorithms::SHA256);
+        assert_eq!(replayed.get(&11).map(Vec::as_slice), Some(pcr11.value()));
+        Ok(())
+    }
+
+    #[test]
+    fn the_registers_of_azures_tdx_firmware_are_predicted() -> eyre::Result<()> {
+        let dir = testdata_dir!("azure-tdx");
+        // Recorded on a second boot: the first one grows the disk after the firmware measured it.
+        let disk = test_file_start(&dir, "/dev/sda", 34 * 512)?;
+        let shim = test_file(&dir, "/boot/efi/EFI/ubuntu/shimx64.efi")?;
+        let image = test_file(&dir, AZURE_IMAGE)?;
+        let pcrs = new_test_tss_client(&dir)?.pcr_read(algorithms::SHA256, &[4, 5])?;
+        assert_eq!(
+            pcrs,
+            [
+                (4, azure_tdx::pcr4(&shim, &image)?),
+                (5, azure_tdx::pcr5(&disk)?)
+            ]
+        );
+
+        // PCR 11 is all systemd-stub's while the firmware runs.
+        let log = EventLog::parse(&test_file(&dir, TPM_LOG)?)?;
+        let mut pcr11 = Register::new(algorithms::SHA256);
+        for hashed in uki(&image)? {
+            pcr11.measure(&hashed);
+        }
+        let replayed = log.replay(algorithms::SHA256);
+        assert_eq!(replayed.get(&11).map(Vec::as_slice), Some(pcr11.value()));
         Ok(())
     }
 
