@@ -129,6 +129,14 @@ where
         Ok(())
     }
 
+    /// Sets `pcr` back to zeros, in every bank. Only the PCRs a TPM lets its user reset can
+    /// be: 16 and 23 on a PC, which are for debugging and for applications.
+    pub fn pcr_reset(&mut self, pcr: u32) -> eyre::Result<()> {
+        let _: (_, Empty) =
+            self.run_authorized(primitives::commands::PCR_RESET, &[pcr], 1, (), 0)?;
+        Ok(())
+    }
+
     /// What an NV index is: its size and attributes.
     pub fn nv_read_public(&mut self, index: u32) -> eyre::Result<NvPublic> {
         let response: NvReadPublicResponse =
@@ -374,6 +382,19 @@ mod tests {
         client.pcr_extend(23, algorithms::SHA256, &event)?;
         let after = client.pcr_read(algorithms::SHA256, &[23])?.remove(0).1;
         assert_eq!(after, sha256(&[before, event.to_vec()].concat()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_pcr_is_reset() -> eyre::Result<()> {
+        let mut client = new_test_tss_client!()?;
+        // PCR 16 is for debugging, and no other test touches it.
+        client.pcr_extend(16, algorithms::SHA256, &[0x11; 32])?;
+        client.pcr_reset(16)?;
+        let value = client.pcr_read(algorithms::SHA256, &[16])?.remove(0).1;
+        assert_eq!(value, [0; 32]);
+        // A PCR of the boot cannot be reset.
+        assert!(client.pcr_reset(0).is_err());
         Ok(())
     }
 

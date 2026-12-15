@@ -5,6 +5,7 @@ use crate::PcrSelection;
 pub mod commands {
     pub const CREATE_PRIMARY: u32 = 0x00000131;
     pub const DICTIONARY_ATTACK_LOCK_RESET: u32 = 0x00000139;
+    pub const PCR_RESET: u32 = 0x0000013D;
     pub const STARTUP: u32 = 0x00000144;
     pub const NV_READ: u32 = 0x0000014E;
     pub const QUOTE: u32 = 0x00000158;
