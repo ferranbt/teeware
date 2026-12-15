@@ -1,6 +1,9 @@
 //! An attestation by a TPM: a quote signed by an attestation key that whoever runs the
 //! machine certifies, with what a verifier needs beside it.
 
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
 use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_FIXED, RSA_PKCS1_2048_8192_SHA256};
 use x509_parser::prelude::{FromDer, GeneralName, ParsedExtension, X509Certificate};
 
@@ -75,10 +78,15 @@ impl Attestation {
     /// The attestation key's certificate and those of its issuers up to the platform's root,
     /// DER, in that order. The issuers' are fetched from where each certificate says its
     /// issuer's is: this makes HTTP requests, and blocks.
+    ///
+    /// What is fetched is kept for as long as the process runs, by where it came from: only
+    /// the first call for a platform's issuers makes requests.
     pub fn certificate_chain(&self) -> Result<Vec<Vec<u8>>> {
         certificate_chain(&self.ak_certificate, |url| {
-            let response = reqwest::blocking::get(url)?.error_for_status()?;
-            Ok::<_, reqwest::Error>(response.bytes()?.to_vec())
+            cached(&FETCHED, url, |url| {
+                let response = reqwest::blocking::get(url)?.error_for_status()?;
+                Ok::<_, reqwest::Error>(response.bytes()?.to_vec())
+            })
         })
     }
 
@@ -170,6 +178,25 @@ impl Attestation {
     }
 }
 
+/// The certificates [`Attestation::certificate_chain`] fetched, by their address.
+static FETCHED: Mutex<BTreeMap<String, Vec<u8>>> = Mutex::new(BTreeMap::new());
+
+/// What is at `url`: from `cache`, or from `fetch` and then kept there. A fetch that fails
+/// keeps nothing, and is made again the next time.
+fn cached<E>(
+    cache: &Mutex<BTreeMap<String, Vec<u8>>>,
+    url: &str,
+    fetch: impl FnOnce(&str) -> Result<Vec<u8>, E>,
+) -> Result<Vec<u8>, E> {
+    if let Some(kept) = cache.lock().unwrap().get(url) {
+        return Ok(kept.clone());
+    }
+    // Not under the lock: a fetch can take long, and two at once only fetch twice.
+    let fetched = fetch(url)?;
+    cache.lock().unwrap().insert(url.into(), fetched.clone());
+    Ok(fetched)
+}
+
 /// Checks a chain of certificates (DER) up to `root`, and returns the public key the first
 /// one is for.
 pub fn verify_chain(chain: &[Vec<u8>], root: &[u8]) -> Result<Vec<u8>> {
@@ -245,4 +272,34 @@ fn issuer_url(certificate: &[u8]) -> Result<Option<String>> {
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn what_was_fetched_is_not_fetched_again() {
+        let cache = Mutex::new(BTreeMap::new());
+        let fetches = Cell::new(0);
+        let fetch = |url: &str| {
+            fetches.set(fetches.get() + 1);
+            if url == "down" {
+                return Err("no answer");
+            }
+            Ok(url.as_bytes().to_vec())
+        };
+
+        assert_eq!(cached(&cache, "a", fetch), Ok(b"a".to_vec()));
+        assert_eq!(cached(&cache, "a", fetch), Ok(b"a".to_vec()));
+        assert_eq!(fetches.get(), 1);
+        // Each address is its own.
+        assert_eq!(cached(&cache, "b", fetch), Ok(b"b".to_vec()));
+        assert_eq!(fetches.get(), 2);
+        // A failure is not kept.
+        assert_eq!(cached(&cache, "down", fetch), Err("no answer"));
+        assert_eq!(cached(&cache, "down", fetch), Err("no answer"));
+        assert_eq!(fetches.get(), 4);
+    }
 }
