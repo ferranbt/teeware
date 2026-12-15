@@ -10,7 +10,7 @@ repository.workspace = true
 exclude = ["testdata"]
 
 [dependencies]
-teeware-tss-client = { path = "../tss-client", version = "0.1.0" }
+teeware-tss-client.workspace = true
 x509-parser = "0.17.0"
 
 [dev-dependencies]
