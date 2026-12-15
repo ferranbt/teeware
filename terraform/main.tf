@@ -90,11 +90,6 @@ resource "google_compute_instance" "tee" {
   }
 
   metadata = {
-<<<<<<< Updated upstream
-    ssh-keys = "${var.ssh_user}:${trimspace(file(pathexpand(var.ssh_public_key_file)))}"
-    # The kernel's TDX driver, for quotes through /sys/kernel/config/tsm.
-    startup-script = "modprobe tdx_guest"
-=======
     ssh-keys       = "${var.ssh_user}:${trimspace(file(pathexpand(var.ssh_public_key_file)))}"
     startup-script = <<-EOT
       #!/bin/bash
@@ -118,7 +113,6 @@ resource "google_compute_instance" "tee" {
         reboot
       fi
     EOT
->>>>>>> Stashed changes
   }
 
   confidential_instance_config {
