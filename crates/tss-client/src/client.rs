@@ -4,7 +4,7 @@ use crate::primitives::{
     ResponseHeader, Scheme, SensitiveCreate, TaggedDigest,
 };
 use crate::PcrSelection;
-use tss_serde::{Tpm2b, Tpm2bOf, TssDeserialize, TssReader, TssSerialize};
+use teeware_tss_serde::{Tpm2b, Tpm2bOf, TssDeserialize, TssReader, TssSerialize};
 
 /// A trait for abstracting the underlying transport mechanism used to communicate with a TPM.
 ///
@@ -43,7 +43,7 @@ impl std::error::Error for TpmError {}
 /// # Examples
 ///
 /// ```no_run
-/// use tss_client::{DeviceTransport, TssClient};
+/// use teeware_tss_client::{DeviceTransport, TssClient};
 ///
 /// let mut client = TssClient::new(DeviceTransport::default());
 /// ```

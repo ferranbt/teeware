@@ -67,16 +67,19 @@ impl PCSClient {
     }
 
     /// Everything Intel publishes that `quote` is checked against, for
-    /// [`dcap::Quote::verify`].
-    pub async fn get_tdx_collateral(&self, quote: &dcap::Quote) -> eyre::Result<dcap::Collateral> {
+    /// [`teeware_dcap::Quote::verify`].
+    pub async fn get_tdx_collateral(
+        &self,
+        quote: &teeware_dcap::Quote,
+    ) -> eyre::Result<teeware_dcap::Collateral> {
         let fmspc: String = quote.fmspc()?.iter().map(|b| format!("{b:02X}")).collect();
         let ca = match quote.pck_ca()? {
-            dcap::PckCa::Platform => CaType::Platform,
-            dcap::PckCa::Processor => CaType::Processor,
+            teeware_dcap::PckCa::Platform => CaType::Platform,
+            teeware_dcap::PckCa::Processor => CaType::Processor,
         };
         let tcb_info = self.get_tdx_tcb_info(&fmspc).await?;
         let qe_identity = self.get_tdx_qe_identity().await?;
-        Ok(dcap::Collateral {
+        Ok(teeware_dcap::Collateral {
             tcb_info: tcb_info.body,
             tcb_info_issuer_chain: tcb_info.issuer_chain,
             qe_identity: qe_identity.body,
@@ -116,7 +119,7 @@ impl PCSClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use test_support::{new_test_http_client, test_now, testdata_dir};
+    use teeware_test_support::{new_test_http_client, test_now, testdata_dir};
     use x509_parser::prelude::FromDer;
 
     // These run on a Confidential VM (TDX) and against Intel's service: see the README.
@@ -125,8 +128,8 @@ mod tests {
     #[tokio::test]
     async fn get_tdx_collateral() -> eyre::Result<()> {
         let dir = testdata_dir!();
-        let quote = tsm_configfs::new_test_tsm_client(&dir)?.get_report([0x42; 64])?;
-        let quote = dcap::Quote::parse(&quote)?;
+        let quote = teeware_tsm_configfs::new_test_tsm_client(&dir)?.get_report([0x42; 64])?;
+        let quote = teeware_dcap::Quote::parse(&quote)?;
         let client = PCSClient::new(new_test_http_client(&dir));
         let collateral = client.get_tdx_collateral(&quote).await?;
         quote.verify(&collateral, test_now(&dir)?)?;

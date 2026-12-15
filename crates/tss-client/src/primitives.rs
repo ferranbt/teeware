@@ -1,4 +1,4 @@
-use tss_serde::{Tpm2b, Tpm2bOf, TssDeserialize, TssError, TssSerialize};
+use teeware_tss_serde::{Tpm2b, Tpm2bOf, TssDeserialize, TssError, TssSerialize};
 
 use crate::PcrSelection;
 
@@ -103,7 +103,7 @@ pub struct RawResponse {
 }
 
 impl TssDeserialize for RawResponse {
-    fn from_tss_reader(reader: &mut tss_serde::TssReader) -> Result<Self, TssError> {
+    fn from_tss_reader(reader: &mut teeware_tss_serde::TssReader) -> Result<Self, TssError> {
         let bytes = Vec::from_tss_reader(reader)?;
         Ok(RawResponse { bytes })
     }
@@ -112,7 +112,7 @@ impl TssDeserialize for RawResponse {
 pub struct Empty {}
 
 impl TssDeserialize for Empty {
-    fn from_tss_reader(reader: &mut tss_serde::TssReader) -> Result<Self, TssError> {
+    fn from_tss_reader(reader: &mut teeware_tss_serde::TssReader) -> Result<Self, TssError> {
         if reader.remaining() != 0 {
             return Err(TssError::InvalidFormat);
         }
@@ -139,7 +139,7 @@ pub struct TaggedProperty {
 }
 
 impl TssDeserialize for CapabilitiesResponse {
-    fn from_tss_reader(reader: &mut tss_serde::TssReader) -> Result<Self, TssError> {
+    fn from_tss_reader(reader: &mut teeware_tss_serde::TssReader) -> Result<Self, TssError> {
         let more_data = bool::from_tss_reader(reader)?;
         let capability = u32::from_tss_reader(reader)?;
 
@@ -261,7 +261,7 @@ pub struct Quote {
 }
 
 impl TssDeserialize for Quote {
-    fn from_tss_reader(reader: &mut tss_serde::TssReader) -> Result<Self, TssError> {
+    fn from_tss_reader(reader: &mut teeware_tss_serde::TssReader) -> Result<Self, TssError> {
         Ok(Self {
             attest: Tpm2b::from_tss_reader(reader)?.0,
             signature: reader.read_bytes(reader.remaining())?,

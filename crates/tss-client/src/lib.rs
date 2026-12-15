@@ -11,7 +11,7 @@ mod primitives;
 pub use primitives::*;
 
 mod transport;
-pub use test_support::{test_tee, testdata_dir};
+pub use teeware_test_support::{test_tee, testdata_dir};
 pub use transport::*;
 
 mod attest;

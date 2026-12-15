@@ -1,4 +1,4 @@
-use tss_serde::{Tpm2b, Tpm2bOf, TssDeserialize, TssSerialize};
+use teeware_tss_serde::{Tpm2b, Tpm2bOf, TssDeserialize, TssSerialize};
 
 #[derive(TssSerialize, TssDeserialize, Debug, PartialEq)]
 struct TpmGetRandomCommand {

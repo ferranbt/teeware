@@ -1,5 +1,6 @@
 [package]
-name = "tss-serde"
+name = "teeware-tss-serde"
+description = "Serialization of TPM 2.0 structures"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,7 +9,7 @@ homepage.workspace = true
 repository.workspace = true
 
 [dependencies]
-tss-serde-derive.workspace = true
+teeware-tss-serde-derive.workspace = true
 
 [dev-dependencies]
 trybuild = "1.0"

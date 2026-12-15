@@ -131,7 +131,8 @@ mod tests {
 
     #[test]
     fn a_certificate_says_which_platform() -> eyre::Result<()> {
-        let client = tsm_configfs::new_test_tsm_client(&test_support::testdata_dir!())?;
+        let client =
+            teeware_tsm_configfs::new_test_tsm_client(&teeware_test_support::testdata_dir!())?;
         let quote = Quote::parse(&client.get_report([0x42; 64])?)?;
         Platform::parse(&quote.signature.pck_certificates[0])?;
 

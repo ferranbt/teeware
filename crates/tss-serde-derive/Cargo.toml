@@ -1,5 +1,6 @@
 [package]
-name = "tss-serde-derive"
+name = "teeware-tss-serde-derive"
+description = "Derive macros for tss-serde"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

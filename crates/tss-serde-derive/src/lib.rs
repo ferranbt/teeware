@@ -74,13 +74,13 @@ fn generate_enum_serialize_impl(input: &DeriveInput, data: &DataEnum) -> syn::Re
         quote! {
             #pattern => {
                 let selector: #selector_type = #selector;
-                buffer.extend_from_slice(&::tss_serde::TssSerialize::to_tss_bytes(&selector));
-                #(buffer.extend_from_slice(&::tss_serde::TssSerialize::to_tss_bytes(#bindings));)*
+                buffer.extend_from_slice(&::teeware_tss_serde::TssSerialize::to_tss_bytes(&selector));
+                #(buffer.extend_from_slice(&::teeware_tss_serde::TssSerialize::to_tss_bytes(#bindings));)*
             }
         }
     });
     Ok(quote! {
-        impl ::tss_serde::TssSerialize for #name {
+        impl ::teeware_tss_serde::TssSerialize for #name {
             fn to_tss_bytes(&self) -> Vec<u8> {
                 let mut buffer = Vec::new();
                 match self {
@@ -103,17 +103,17 @@ fn generate_enum_deserialize_impl(
         .map(|(selector, pattern, bindings)| {
             quote! {
                 if selector == #selector {
-                    #(let #bindings = ::tss_serde::TssDeserialize::from_tss_reader(reader)?;)*
+                    #(let #bindings = ::teeware_tss_serde::TssDeserialize::from_tss_reader(reader)?;)*
                     return Ok(#pattern);
                 }
             }
         });
     Ok(quote! {
-        impl ::tss_serde::TssDeserialize for #name {
-            fn from_tss_reader(reader: &mut ::tss_serde::TssReader) -> Result<Self, ::tss_serde::TssError> {
-                let selector: #selector_type = ::tss_serde::TssDeserialize::from_tss_reader(reader)?;
+        impl ::teeware_tss_serde::TssDeserialize for #name {
+            fn from_tss_reader(reader: &mut ::teeware_tss_serde::TssReader) -> Result<Self, ::teeware_tss_serde::TssError> {
+                let selector: #selector_type = ::teeware_tss_serde::TssDeserialize::from_tss_reader(reader)?;
                 #(#arms)*
-                Err(::tss_serde::TssError::Custom(format!(
+                Err(::teeware_tss_serde::TssError::Custom(format!(
                     "{} has no variant for selector {:#x}",
                     stringify!(#name),
                     selector
@@ -136,7 +136,7 @@ fn generate_serialize_impl(input: &DeriveInput) -> syn::Result<TokenStream2> {
         .collect::<syn::Result<Vec<_>>>()?;
 
     Ok(quote! {
-        impl ::tss_serde::TssSerialize for #name {
+        impl ::teeware_tss_serde::TssSerialize for #name {
             fn to_tss_bytes(&self) -> Vec<u8> {
                 let mut buffer = Vec::new();
                 #(#serialize_fields)*
@@ -176,8 +176,8 @@ fn generate_deserialize_impl(input: &DeriveInput) -> syn::Result<TokenStream2> {
         .collect();
 
     Ok(quote! {
-        impl ::tss_serde::TssDeserialize for #name {
-            fn from_tss_reader(reader: &mut ::tss_serde::TssReader) -> Result<Self, ::tss_serde::TssError> {
+        impl ::teeware_tss_serde::TssDeserialize for #name {
+            fn from_tss_reader(reader: &mut ::teeware_tss_serde::TssReader) -> Result<Self, ::teeware_tss_serde::TssError> {
                 #(#deserialize_fields)*
 
                 Ok(Self {
@@ -241,7 +241,7 @@ fn generate_field_serialize(field_name: &Ident, field_type: &Type) -> syn::Resul
         }
         _ => {
             quote! {
-                buffer.extend_from_slice(&::tss_serde::TssSerialize::to_tss_bytes(&self.#field_name));
+                buffer.extend_from_slice(&::teeware_tss_serde::TssSerialize::to_tss_bytes(&self.#field_name));
             }
         }
     };
@@ -252,16 +252,16 @@ fn generate_field_serialize(field_name: &Ident, field_type: &Type) -> syn::Resul
 fn generate_field_deserialize(field_type: &Type) -> syn::Result<TokenStream2> {
     let deserialize_logic = match type_to_string(field_type).as_str() {
         "u8" => quote! {
-            ::tss_serde::TssDeserialize::from_tss_reader(reader)?
+            ::teeware_tss_serde::TssDeserialize::from_tss_reader(reader)?
         },
         "u16" => quote! {
-            ::tss_serde::TssDeserialize::from_tss_reader(reader)?
+            ::teeware_tss_serde::TssDeserialize::from_tss_reader(reader)?
         },
         "u32" => quote! {
-            ::tss_serde::TssDeserialize::from_tss_reader(reader)?
+            ::teeware_tss_serde::TssDeserialize::from_tss_reader(reader)?
         },
         "u64" => quote! {
-            ::tss_serde::TssDeserialize::from_tss_reader(reader)?
+            ::teeware_tss_serde::TssDeserialize::from_tss_reader(reader)?
         },
         "i8" => quote! {
             reader.read_u8()? as i8
@@ -296,7 +296,7 @@ fn generate_field_deserialize(field_type: &Type) -> syn::Result<TokenStream2> {
                 {
                     let mut array = [0u16; #count];
                     for i in 0..#count {
-                        array[i] = ::tss_serde::TssDeserialize::from_tss_reader(reader)?;
+                        array[i] = ::teeware_tss_serde::TssDeserialize::from_tss_reader(reader)?;
                     }
                     array
                 }
@@ -308,7 +308,7 @@ fn generate_field_deserialize(field_type: &Type) -> syn::Result<TokenStream2> {
                 {
                     let mut array = [0u32; #count];
                     for i in 0..#count {
-                        array[i] = ::tss_serde::TssDeserialize::from_tss_reader(reader)?;
+                        array[i] = ::teeware_tss_serde::TssDeserialize::from_tss_reader(reader)?;
                     }
                     array
                 }
@@ -316,7 +316,7 @@ fn generate_field_deserialize(field_type: &Type) -> syn::Result<TokenStream2> {
         }
         _ => {
             quote! {
-                ::tss_serde::TssDeserialize::from_tss_reader(reader)?
+                ::teeware_tss_serde::TssDeserialize::from_tss_reader(reader)?
             }
         }
     };

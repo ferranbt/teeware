@@ -1,14 +1,16 @@
 [package]
-name = "pcs-client"
+name = "teeware-pcs-client"
+description = "Client for Intel's Provisioning Certification Service: the collateral TDX quotes are verified against"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
+exclude = ["testdata"]
 
 [dependencies]
-dcap = { path = "../dcap" }
+teeware-dcap = { path = "../dcap", version = "0.1.0" }
 eyre = "0.6"
 reqwest = { version = "0.12", features = ["__rustls"] }
 tokio = { version = "1.39", features = ["full"] }
@@ -17,5 +19,5 @@ urlencoding = "2.1"
 reqwest-middleware = "0.4"
 
 [dev-dependencies]
-test-support.workspace = true
-tsm-configfs = { path = "../tsm-configfs" }
+teeware-test-support.workspace = true
+teeware-tsm-configfs = { path = "../tsm-configfs" }

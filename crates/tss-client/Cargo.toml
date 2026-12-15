@@ -1,16 +1,18 @@
 [package]
-name = "tss-client"
+name = "teeware-tss-client"
+description = "TPM 2.0 client: commands, quotes and attestation over a device, TCP or SSH"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
+exclude = ["testdata"]
 
 [dependencies]
 eyre.workspace = true
-tss-serde.workspace = true
-test-support.workspace = true
+teeware-tss-serde.workspace = true
+teeware-test-support.workspace = true
 base64 = "0.22.1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 ring = "0.17"

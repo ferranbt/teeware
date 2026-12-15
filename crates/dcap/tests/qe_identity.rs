@@ -1,8 +1,8 @@
 //! The enclave that signed a quote against Intel's identity of the TDX quoting enclave, as
 //! Intel's service handed it out when the quote was taken. See `support`.
 
-use dcap::{Error, QeIdentity, Quote, TcbStatus};
-use test_support::testdata_dir;
+use teeware_dcap::{Error, QeIdentity, Quote, TcbStatus};
+use teeware_test_support::testdata_dir;
 
 mod support;
 use support::{Recorded, QUARTER};
@@ -30,7 +30,7 @@ fn the_quoting_enclave_is_intels() -> eyre::Result<()> {
 fn another_enclave_is_refused() -> eyre::Result<()> {
     let recorded = support::recorded(&testdata_dir!())?;
     let identity = identity(&recorded)?;
-    let refused = |change: fn(&mut dcap::EnclaveReport)| {
+    let refused = |change: fn(&mut teeware_dcap::EnclaveReport)| {
         let mut quote = Quote::parse(&recorded.quote).unwrap();
         change(&mut quote.signature.qe_report);
         quote.qe_tcb(&identity).err()

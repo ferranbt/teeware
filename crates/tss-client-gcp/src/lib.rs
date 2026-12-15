@@ -1,4 +1,4 @@
-//! Google Compute Engine's vTPM, for [`tss_client`].
+//! Google Compute Engine's vTPM, for [`teeware_tss_client`].
 //!
 //! Every Shielded or Confidential VM has an attestation key (AK) that Google certifies. The
 //! vTPM keeps, in NV indices, the template that recreates the key and its certificate, for
@@ -6,8 +6,8 @@
 //! are those of a VM on Compute Engine:
 //!
 //! ```no_run
-//! use tss_client::{attest, DeviceTransport, TssClient};
-//! use tss_client_gcp::{AkAlgorithm, AK_ROOT};
+//! use teeware_tss_client::{attest, DeviceTransport, TssClient};
+//! use teeware_tss_client_gcp::{AkAlgorithm, AK_ROOT};
 //!
 //! let mut client = TssClient::new(DeviceTransport::default());
 //! let attestation = attest(&mut client, &AkAlgorithm::Ecc, b"a nonce", &[0, 7])?;
@@ -15,7 +15,7 @@
 //! # Ok::<(), eyre::Report>(())
 //! ```
 
-use tss_client::{handles, Platform, PrimaryKey, Transport, TssClient};
+use teeware_tss_client::{handles, Platform, PrimaryKey, Transport, TssClient};
 use x509_parser::der_parser::parse_der;
 use x509_parser::oid_registry::Oid;
 use x509_parser::prelude::{FromDer, X509Certificate};
@@ -82,7 +82,7 @@ const INSTANCE_EXTENSION: &[u64] = &[1, 3, 6, 1, 4, 1, 11129, 2, 1, 21];
 
 impl Instance {
     /// What an attestation key's certificate (DER) says of the VM. It is Google's word once
-    /// the certificate is verified: [`tss_client::Attestation::verify`] with [`AK_ROOT`].
+    /// the certificate is verified: [`teeware_tss_client::Attestation::verify`] with [`AK_ROOT`].
     pub fn of(certificate: &[u8]) -> eyre::Result<Self> {
         let (_, certificate) = X509Certificate::from_der(certificate)?;
         let oid = Oid::from(INSTANCE_EXTENSION).map_err(|_| eyre::eyre!("not an OID"))?;
@@ -115,7 +115,7 @@ impl Instance {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tss_client::{
+    use teeware_tss_client::{
         algorithms, attest, certificate_chain, new_test_tss_client, testdata_dir, verify_chain,
         Signature,
     };
@@ -134,7 +134,7 @@ mod tests {
 
     /// What [`certificate_chain`] fetches with, for a test whose fixture is the folder `dir`.
     fn fetch(dir: &str) -> impl Fn(&str) -> eyre::Result<Vec<u8>> {
-        let client = test_support::new_test_http_client(dir);
+        let client = teeware_test_support::new_test_http_client(dir);
         let runtime = tokio::runtime::Runtime::new().unwrap();
         move |url| {
             runtime.block_on(async {

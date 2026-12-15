@@ -1,8 +1,8 @@
 //! The platform of a quote against Intel's TCB info for its family, as Intel's service handed
 //! it out when the quote was taken. See `support`.
 
-use dcap::{Error, Quote, TcbInfo, TcbStatus};
-use test_support::testdata_dir;
+use teeware_dcap::{Error, Quote, TcbInfo, TcbStatus};
+use teeware_test_support::testdata_dir;
 
 mod support;
 use support::{Recorded, QUARTER};
