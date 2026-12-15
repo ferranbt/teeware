@@ -3,7 +3,7 @@ use crate::primitives::{
     NvReadParameters, NvReadPublicResponse, PcrReadResponse, Quote, QuoteParameters,
     ResponseHeader, Scheme, SensitiveCreate, TaggedDigest,
 };
-use crate::PcrSelection;
+use crate::{ensure, Error, PcrSelection, Result};
 use teeware_tss_serde::{Tpm2b, Tpm2bOf, TssDeserialize, TssReader, TssSerialize};
 
 /// A trait for abstracting the underlying transport mechanism used to communicate with a TPM.
@@ -13,22 +13,8 @@ use teeware_tss_serde::{Tpm2b, Tpm2bOf, TssDeserialize, TssReader, TssSerialize}
 pub trait Transport {
     /// Sends one command and returns the TPM's whole response, header included, whatever its
     /// response code. An error is a failure to exchange them at all.
-    fn send_command(&mut self, command: &[u8]) -> eyre::Result<Vec<u8>>;
+    fn send_command(&mut self, command: &[u8]) -> Result<Vec<u8>>;
 }
-
-/// A response code other than success (`TPM_RC`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TpmError {
-    pub code: u32,
-}
-
-impl std::fmt::Display for TpmError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "the TPM answered with response code {:#010x}", self.code)
-    }
-}
-
-impl std::error::Error for TpmError {}
 
 /// A TSS (TPM Software Stack) client for communicating with Trusted Platform Modules (TPMs).
 ///
@@ -64,7 +50,7 @@ where
         self.transport
     }
 
-    pub fn startup(&mut self, startup_type: u16) -> eyre::Result<()> {
+    pub fn startup(&mut self, startup_type: u16) -> Result<()> {
         let command = primitives::StartupCommand { startup_type };
         let _ = self.run_command::<Empty>(primitives::commands::STARTUP, command)?;
         Ok(())
@@ -75,7 +61,7 @@ where
         capability: u32,
         property: u32,
         property_count: u32,
-    ) -> eyre::Result<CapabilitiesResponse> {
+    ) -> Result<CapabilitiesResponse> {
         let result: CapabilitiesResponse = self.run_command(
             primitives::commands::GET_CAPABILITY,
             primitives::GetCapabilityCommand {
@@ -88,7 +74,7 @@ where
     }
 
     /// The values of `pcrs` in the bank of `algorithm`, by ascending index.
-    pub fn pcr_read(&mut self, algorithm: u16, pcrs: &[u32]) -> eyre::Result<Vec<(u32, Vec<u8>)>> {
+    pub fn pcr_read(&mut self, algorithm: u16, pcrs: &[u32]) -> Result<Vec<(u32, Vec<u8>)>> {
         let mut values = Vec::new();
         let mut remaining: Vec<u32> = pcrs.to_vec();
         remaining.sort_unstable();
@@ -105,8 +91,9 @@ where
                 .into_iter()
                 .flat_map(|selection| selection.pcrs)
                 .collect();
-            eyre::ensure!(
+            ensure!(
                 response.digests.len() == read.len() && !read.is_empty(),
+                Decode,
                 "the TPM read none of PCRs {remaining:?}"
             );
             for (pcr, digest) in read.into_iter().zip(response.digests) {
@@ -119,7 +106,7 @@ where
     }
 
     /// Extends `pcr` in the bank of `algorithm` with `digest`.
-    pub fn pcr_extend(&mut self, pcr: u32, algorithm: u16, digest: &[u8]) -> eyre::Result<()> {
+    pub fn pcr_extend(&mut self, pcr: u32, algorithm: u16, digest: &[u8]) -> Result<()> {
         let digests = vec![TaggedDigest {
             algorithm,
             digest: digest.to_vec(),
@@ -131,14 +118,14 @@ where
 
     /// Sets `pcr` back to zeros, in every bank. Only the PCRs a TPM lets its user reset can
     /// be: 16 and 23 on a PC, which are for debugging and for applications.
-    pub fn pcr_reset(&mut self, pcr: u32) -> eyre::Result<()> {
+    pub fn pcr_reset(&mut self, pcr: u32) -> Result<()> {
         let _: (_, Empty) =
             self.run_authorized(primitives::commands::PCR_RESET, &[pcr], 1, (), 0)?;
         Ok(())
     }
 
     /// What an NV index is: its size and attributes.
-    pub fn nv_read_public(&mut self, index: u32) -> eyre::Result<NvPublic> {
+    pub fn nv_read_public(&mut self, index: u32) -> Result<NvPublic> {
         let response: NvReadPublicResponse =
             self.run_command(primitives::commands::NV_READ_PUBLIC, index)?;
         Ok(response.public.0)
@@ -146,7 +133,7 @@ where
 
     /// The whole contents of an NV index, authorized by `auth_handle` with an empty password:
     /// the index itself, or a hierarchy such as [`primitives::handles::OWNER`].
-    pub fn nv_read(&mut self, auth_handle: u32, index: u32) -> eyre::Result<Vec<u8>> {
+    pub fn nv_read(&mut self, auth_handle: u32, index: u32) -> Result<Vec<u8>> {
         /// No TPM's limit for one read is below this (`TPM_PT_NV_BUFFER_MAX`).
         const CHUNK: usize = 512;
         let size = self.nv_read_public(index)?.data_size as usize;
@@ -163,8 +150,9 @@ where
                 parameters,
                 0,
             )?;
-            eyre::ensure!(
+            ensure!(
                 !chunk.0.is_empty(),
+                Decode,
                 "the TPM read nothing of NV index {index:#x}"
             );
             data.extend_from_slice(&chunk.0);
@@ -175,7 +163,7 @@ where
     /// Creates the primary key that `template` (a `TPMT_PUBLIC`, encoded: see
     /// [`primitives::Public`]) describes under `hierarchy`, and loads it. The same template
     /// gives the same key every time. Flush the handle with [`Self::flush_context`] when done.
-    pub fn create_primary(&mut self, hierarchy: u32, template: &[u8]) -> eyre::Result<PrimaryKey> {
+    pub fn create_primary(&mut self, hierarchy: u32, template: &[u8]) -> Result<PrimaryKey> {
         let parameters = CreatePrimaryParameters {
             // No password, no data.
             sensitive: Tpm2bOf(SensitiveCreate::default()),
@@ -206,7 +194,7 @@ where
         qualifying_data: &[u8],
         algorithm: u16,
         pcrs: &[u32],
-    ) -> eyre::Result<Quote> {
+    ) -> Result<Quote> {
         let parameters = QuoteParameters {
             qualifying_data: qualifying_data.into(),
             scheme: Scheme::Null,
@@ -218,7 +206,7 @@ where
     }
 
     /// Unloads a key or session.
-    pub fn flush_context(&mut self, handle: u32) -> eyre::Result<()> {
+    pub fn flush_context(&mut self, handle: u32) -> Result<()> {
         let _ = self.run_command::<Empty>(primitives::commands::FLUSH_CONTEXT, handle)?;
         Ok(())
     }
@@ -227,7 +215,7 @@ where
     ///
     /// A TPM adds one to that count each time it starts without having been shut down, and
     /// past its limit refuses every key that is protected against guessing.
-    pub fn dictionary_attack_lock_reset(&mut self) -> eyre::Result<()> {
+    pub fn dictionary_attack_lock_reset(&mut self) -> Result<()> {
         let lockout = primitives::handles::LOCKOUT;
         let _: (_, Empty) = self.run_authorized(
             primitives::commands::DICTIONARY_ATTACK_LOCK_RESET,
@@ -243,7 +231,7 @@ where
         &mut self,
         command_code: u32,
         command_body: impl TssSerialize,
-    ) -> eyre::Result<TS> {
+    ) -> Result<TS> {
         let body = command_body.to_tss_bytes();
         let response = self.transmit(primitives::tags::NO_SESSIONS, command_code, &body)?;
         let result = TS::from_tss_bytes(&response)?;
@@ -259,7 +247,7 @@ where
         authorized: usize,
         parameters: impl TssSerialize,
         response_handles: usize,
-    ) -> eyre::Result<(Vec<u32>, TS)> {
+    ) -> Result<(Vec<u32>, TS)> {
         // The handles, the sessions with the size they take, and the parameters.
         let mut body: Vec<u8> = handles.iter().flat_map(u32::to_tss_bytes).collect();
         let sessions: Vec<u8> = (0..authorized)
@@ -281,7 +269,7 @@ where
     }
 
     /// Sends a command and returns what follows the header of a successful response.
-    fn transmit(&mut self, tag: u16, command_code: u32, body: &[u8]) -> eyre::Result<Vec<u8>> {
+    fn transmit(&mut self, tag: u16, command_code: u32, body: &[u8]) -> Result<Vec<u8>> {
         let header = primitives::CommandHeader {
             tag,
             command_code,
@@ -302,10 +290,7 @@ where
             std::thread::sleep(std::time::Duration::from_millis(10 * tries));
         };
         if header.response_code != 0 {
-            return Err(TpmError {
-                code: header.response_code,
-            }
-            .into());
+            return Err(Error::Tpm(header.response_code));
         }
         Ok(response[10..].to_vec())
     }
@@ -353,10 +338,7 @@ mod tests {
         let mut client = new_test_tss_client!()?;
         // A TPM that is running was already started. TPM_RC_INITIALIZE.
         let error = client.startup(primitives::startup_type::CLEAR).unwrap_err();
-        assert_eq!(
-            error.downcast_ref::<TpmError>(),
-            Some(&TpmError { code: 0x100 })
-        );
+        assert_eq!(error, Error::Tpm(0x100));
         Ok(())
     }
 
@@ -463,6 +445,6 @@ mod tests {
 
     #[test]
     fn the_lockout_is_reset() -> eyre::Result<()> {
-        new_test_tss_client!()?.dictionary_attack_lock_reset()
+        Ok(new_test_tss_client!()?.dictionary_attack_lock_reset()?)
     }
 }

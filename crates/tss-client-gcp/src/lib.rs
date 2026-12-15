@@ -12,10 +12,11 @@
 //! let mut client = TssClient::new(DeviceTransport::default());
 //! let attestation = attest(&mut client, &AkAlgorithm::Ecc, b"a nonce", &[0, 7])?;
 //! attestation.verify(&attestation.certificate_chain()?, AK_ROOT)?;
-//! # Ok::<(), eyre::Report>(())
+//! # Ok::<(), teeware_tss_client_gcp::Error>(())
 //! ```
 
-use teeware_tss_client::{handles, Platform, PrimaryKey, Transport, TssClient};
+pub use teeware_tss_client::Error;
+use teeware_tss_client::{handles, Platform, PrimaryKey, Result, Transport, TssClient};
 use x509_parser::der_parser::parse_der;
 use x509_parser::oid_registry::Oid;
 use x509_parser::prelude::{FromDer, X509Certificate};
@@ -52,15 +53,15 @@ impl AkAlgorithm {
 
 impl Platform for AkAlgorithm {
     /// The primary key of the endorsement hierarchy that the template in NV describes.
-    fn load_ak<T: Transport>(&self, client: &mut TssClient<T>) -> eyre::Result<PrimaryKey> {
+    fn load_ak<T: Transport>(&self, client: &mut TssClient<T>) -> Result<PrimaryKey> {
         let template = client.nv_read(handles::OWNER, self.template_index())?;
         client.create_primary(handles::ENDORSEMENT, &template)
     }
 
-    fn ak_certificate<T: Transport>(&self, client: &mut TssClient<T>) -> eyre::Result<Vec<u8>> {
+    fn ak_certificate<T: Transport>(&self, client: &mut TssClient<T>) -> Result<Vec<u8>> {
         let mut certificate = client.nv_read(handles::OWNER, self.certificate_index())?;
         // The index may be larger than the certificate: keep the certificate it starts with.
-        let (rest, _) = X509Certificate::from_der(&certificate)?;
+        let (rest, _) = X509Certificate::from_der(&certificate).map_err(Error::certificate)?;
         let length = certificate.len() - rest.len();
         certificate.truncate(length);
         Ok(certificate)
@@ -83,24 +84,28 @@ const INSTANCE_EXTENSION: &[u64] = &[1, 3, 6, 1, 4, 1, 11129, 2, 1, 21];
 impl Instance {
     /// What an attestation key's certificate (DER) says of the VM. It is Google's word once
     /// the certificate is verified: [`teeware_tss_client::Attestation::verify`] with [`AK_ROOT`].
-    pub fn of(certificate: &[u8]) -> eyre::Result<Self> {
+    pub fn of(certificate: &[u8]) -> Result<Self> {
+        Self::read(certificate).map_err(Error::certificate)
+    }
+
+    fn read(certificate: &[u8]) -> Result<Self, Box<dyn std::error::Error>> {
         let (_, certificate) = X509Certificate::from_der(certificate)?;
-        let oid = Oid::from(INSTANCE_EXTENSION).map_err(|_| eyre::eyre!("not an OID"))?;
+        let oid = Oid::from(INSTANCE_EXTENSION).map_err(|_| "not an OID")?;
         let extension = certificate
             .extensions()
             .iter()
             .find(|extension| extension.oid == oid)
-            .ok_or_else(|| eyre::eyre!("the certificate does not say which VM it is for"))?;
+            .ok_or("the certificate does not say which VM it is for")?;
         // A sequence: zone, project number, project id, instance id, instance name.
         let (_, fields) = parse_der(extension.value)?;
         let fields = fields.as_sequence()?;
-        eyre::ensure!(
-            fields.len() >= 5,
-            "the certificate's VM has {} fields",
-            fields.len()
-        );
+        if fields.len() < 5 {
+            return Err(format!("the certificate's VM has {} fields", fields.len()).into());
+        }
         let text = |i: usize| {
-            Ok::<_, eyre::Report>(std::str::from_utf8(fields[i].as_slice()?)?.to_string())
+            Ok::<_, Box<dyn std::error::Error>>(
+                std::str::from_utf8(fields[i].as_slice()?)?.to_string(),
+            )
         };
         Ok(Self {
             zone: text(0)?,
@@ -234,7 +239,7 @@ mod tests {
         let nothing = |url: &str| Err(eyre::eyre!("no network for {url}"));
         assert!(certificate_chain(&leaf, nothing).is_err());
         assert_eq!(certificate_chain(AK_ROOT, nothing)?, [AK_ROOT]);
-        let again = |_: &str| Ok(chain[1].clone());
+        let again = |_: &str| Ok::<_, Error>(chain[1].clone());
         assert!(certificate_chain(&leaf, again).is_err());
         Ok(())
     }
