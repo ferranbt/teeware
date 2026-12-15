@@ -332,6 +332,35 @@ pub fn test_now(dir: &str) -> std::io::Result<SystemTime> {
     Ok(UNIX_EPOCH + Duration::from_secs(seconds.map_err(std::io::Error::other)?))
 }
 
+/// The file at `path` of the machine a test runs against, for a test whose fixture is the
+/// folder `dir`.
+///
+/// With [`test_tee`] it is read from that machine, as root, and written to `dir` under its
+/// own name. Without it, it is read from there.
+pub fn test_file(dir: &str, path: &str) -> Result<Vec<u8>> {
+    recorded(dir, path, format!("cat '{path}'"))
+}
+
+/// The first `size` bytes of the file at `path`, as [`test_file`]: for a disk, which is too
+/// large to record whole.
+pub fn test_file_start(dir: &str, path: &str, size: usize) -> Result<Vec<u8>> {
+    recorded(dir, path, format!("head -c {size} '{path}'"))
+}
+
+fn recorded(dir: &str, path: &str, command: String) -> Result<Vec<u8>> {
+    let recorded = Path::new(dir).join(Path::new(path).file_name().unwrap_or_default());
+    if let Some(host) = test_tee() {
+        let output =
+            RemoteProxy::new(&host)?.execute_command(&format!("{command} | base64 -w 0; echo"))?;
+        let data = BASE64_STANDARD
+            .decode(output.trim())
+            .map_err(|e| ProxyError::SshCommand(format!("base64 decode failed: {e}")))?;
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(&recorded, data)?;
+    }
+    Ok(std::fs::read(recorded)?)
+}
+
 /// An HTTP client for a test whose fixture is the folder `dir`.
 ///
 /// With [`test_tee`] it is over the network, and every answer is written to `dir`. Without
