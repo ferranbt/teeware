@@ -227,7 +227,8 @@ mod tests {
     #[test]
     fn a_report_is_taken() -> eyre::Result<()> {
         let client = new_test_tsm_client(&teeware_test_support::testdata_dir!())?;
-        assert_eq!(client.get_provider()?, "tdx_guest");
+        // `tdx_guest` in a trust domain, `sev_guest` under SEV-SNP.
+        assert!(client.get_provider()?.ends_with("_guest"));
         let report = client.get_report([0x42; 64])?;
         // The report holds what it was asked for.
         assert!(report.windows(64).any(|window| window == [0x42; 64]));

@@ -37,8 +37,14 @@ pub fn test_tee() -> Option<String> {
     std::env::var("TEEWARE_TEE").ok()
 }
 
-/// The folder of the fixtures of the test this is called in: `testdata/<the test's name>` of
-/// the crate the test is in.
+/// The kind of machine the tests are of, such as `gcp-sev-snp`: `TEEWARE_PLATFORM`, and
+/// `gcp-tdx` without it. Each has its own recordings, so [`test_tee`] is to be one of it.
+pub fn test_platform() -> String {
+    std::env::var("TEEWARE_PLATFORM").unwrap_or_else(|_| "gcp-tdx".to_string())
+}
+
+/// The folder of the fixtures of the test this is called in:
+/// `testdata/<the platform>/<the test's name>` of the crate the test is in.
 #[macro_export]
 macro_rules! testdata_dir {
     () => {{
@@ -46,7 +52,9 @@ macro_rules! testdata_dir {
         // The compiler's name of `here`: the path of the test function, then `::here`.
         let path = std::any::type_name_of_val(&here).trim_end_matches("::here");
         let name = path.trim_end_matches("::{{closure}}").rsplit("::").next();
-        format!("{}/testdata/{}", env!("CARGO_MANIFEST_DIR"), name.unwrap())
+        let platform = $crate::test_platform();
+        let name = name.unwrap();
+        format!("{}/testdata/{platform}/{name}", env!("CARGO_MANIFEST_DIR"))
     }};
 }
 

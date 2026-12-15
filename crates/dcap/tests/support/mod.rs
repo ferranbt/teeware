@@ -1,5 +1,5 @@
 //! What dcap's tests verify: a quote of a real trust domain and what Intel published for it
-//! then. Each test has its own, in `testdata/<the test's name>`.
+//! then. Each test has its own, in `testdata/gcp-tdx/<the test's name>`.
 //!
 //! With `TEEWARE_TEE=user@host` (see the README) the quote is a new one of that machine, taken
 //! with `tsm-configfs`, the collateral is fetched from Intel with `pcs-client`, and both are

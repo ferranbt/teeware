@@ -284,7 +284,7 @@ pub enum Fixture {
 }
 
 /// A client for the test it is called in: see [`new_test_tss_client`]. Its fixture is the
-/// folder `testdata/<the test's name>` of the crate the test is in.
+/// folder `testdata/<the platform>/<the test's name>` of the crate the test is in.
 #[macro_export]
 macro_rules! new_test_tss_client {
     () => {

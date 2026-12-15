@@ -1,8 +1,10 @@
 # The TEE the tests run on when TEEWARE_TEE is set (see the README): one Confidential VM
-# (TDX) on Google Cloud, reachable by SSH from one address, that deletes itself.
+# on Google Cloud, TDX or with -var tee=SEV_SNP, reachable by SSH from one address, that
+# deletes itself.
 #
 #   terraform apply -var project=... -var allowed_cidr="$(curl -4 -s ifconfig.me)/32"
 #   export TEEWARE_TEE="$(terraform output -raw host)"
+#   export TEEWARE_PLATFORM="$(terraform output -raw platform)"
 #   terraform destroy ...
 
 terraform {
@@ -21,6 +23,12 @@ variable "project" {
 variable "zone" {
   type    = string
   default = "europe-west4-a"
+}
+
+variable "tee" {
+  type        = string
+  default     = "TDX"
+  description = "TDX or SEV_SNP"
 }
 
 variable "ssh_user" {
@@ -63,10 +71,11 @@ resource "google_compute_firewall" "ssh" {
 }
 
 resource "google_compute_instance" "tee" {
-  name         = "teeware-tee"
-  machine_type = "c3-standard-4"
-  tags         = ["teeware-tee"]
-  labels       = { env = "e2e-testing", type = "ephemeral-resource" }
+  name             = "teeware-tee"
+  machine_type     = var.tee == "TDX" ? "c3-standard-4" : "n2d-standard-2"
+  min_cpu_platform = var.tee == "TDX" ? null : "AMD Milan"
+  tags             = ["teeware-tee"]
+  labels           = { env = "e2e-testing", type = "ephemeral-resource" }
 
   boot_disk {
     auto_delete = true
@@ -81,13 +90,39 @@ resource "google_compute_instance" "tee" {
   }
 
   metadata = {
+<<<<<<< Updated upstream
     ssh-keys = "${var.ssh_user}:${trimspace(file(pathexpand(var.ssh_public_key_file)))}"
     # The kernel's TDX driver, for quotes through /sys/kernel/config/tsm.
     startup-script = "modprobe tdx_guest"
+=======
+    ssh-keys       = "${var.ssh_user}:${trimspace(file(pathexpand(var.ssh_public_key_file)))}"
+    startup-script = <<-EOT
+      #!/bin/bash
+      # The kernel's driver of the TEE, for reports through /sys/kernel/config/tsm.
+      modprobe tdx_guest || modprobe sev-guest
+      # On the first boot: make a unified kernel image of the running kernel and boot again
+      # from it, so that what systemd-stub measures is there to test. The tests need this
+      # second boot, which takes a couple of minutes to come.
+      uki=/boot/efi/EFI/Linux/teeware.efi
+      if [ ! -e $uki ]; then
+        # Without a boot again if a step fails: it would be at every boot.
+        set -e
+        mkdir -p $(dirname $uki)
+        apt-get update
+        DEBIAN_FRONTEND=noninteractive apt-get install -y systemd-ukify systemd-boot-efi
+        ukify build --linux=/boot/vmlinuz-$(uname -r) --output=$uki \
+          --cmdline="$(sed 's/^BOOT_IMAGE=[^ ]* //' /proc/cmdline)"
+        disk=/dev/$(lsblk -no PKNAME $(findmnt -no SOURCE /boot/efi))
+        efibootmgr --create --disk $disk --part 15 --label teeware-uki \
+          --loader '\EFI\Linux\teeware.efi'
+        reboot
+      fi
+    EOT
+>>>>>>> Stashed changes
   }
 
   confidential_instance_config {
-    confidential_instance_type = "TDX"
+    confidential_instance_type = var.tee
   }
 
   shielded_instance_config {
@@ -104,6 +139,10 @@ resource "google_compute_instance" "tee" {
       seconds = var.max_run_seconds
     }
   }
+}
+
+output "platform" {
+  value = var.tee == "TDX" ? "gcp-tdx" : "gcp-sev-snp"
 }
 
 output "host" {
