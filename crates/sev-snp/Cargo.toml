@@ -1,0 +1,20 @@
+[package]
+name = "teeware-sev-snp"
+description = "Verification of AMD SEV-SNP attestation reports against AMD's certificates"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+exclude = ["testdata"]
+
+[dependencies]
+thiserror.workspace = true
+ring = "0.17"
+x509-parser = "0.17.0"
+
+[dev-dependencies]
+eyre.workspace = true
+teeware-tsm-configfs = { path = "../tsm-configfs" }
+teeware-test-support.workspace = true

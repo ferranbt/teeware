@@ -11,8 +11,17 @@ exclude = ["testdata"]
 
 [dependencies]
 teeware-tss-client.workspace = true
+base64 = "0.22.1"
+ring = "0.17"
+serde_json = "1.0"
+reqwest = { version = "0.12", features = ["__rustls", "json"] }
+reqwest-middleware = { version = "0.4", features = ["json"] }
 
 [dev-dependencies]
 eyre.workspace = true
 teeware-test-support.workspace = true
-tokio = { version = "1", features = ["rt-multi-thread"] }
+teeware-sev-snp = { path = "../sev-snp" }
+teeware-kds-client = { path = "../kds-client" }
+teeware-dcap = { path = "../dcap" }
+teeware-pcs-client = { path = "../pcs-client" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

@@ -1,0 +1,22 @@
+[package]
+name = "teeware-kds-client"
+description = "Client for AMD's Key Distribution Service: the certificates SEV-SNP reports are verified with"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+exclude = ["testdata"]
+
+[dependencies]
+teeware-sev-snp = { path = "../sev-snp", version = "0.2.0" }
+eyre = "0.6"
+reqwest = { version = "0.12", features = ["__rustls"] }
+reqwest-middleware = "0.4"
+x509-parser = "0.17.0"
+
+[dev-dependencies]
+teeware-test-support.workspace = true
+teeware-tsm-configfs = { path = "../tsm-configfs" }
+tokio = { version = "1.39", features = ["macros", "rt-multi-thread"] }

@@ -203,6 +203,12 @@ impl<F: Fs> TsmClient<F> {
         Ok(report)
     }
 
+    /// What the provider gives beside the last report: under SEV-SNP, the table of the
+    /// certificates the report is verified with. Empty if it gives nothing.
+    pub fn get_auxiliary(&self) -> Result<Vec<u8>> {
+        self.fs.read(self.session_path.join("auxblob"))
+    }
+
     /// Get the TSM provider name
     pub fn get_provider(&self) -> Result<String> {
         let provider_path = self.session_path.join("provider");

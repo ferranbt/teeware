@@ -246,6 +246,8 @@ impl Drop for RemoteProxy {
 struct HttpFixture {
     dir: PathBuf,
     record: bool,
+    /// Whether a request is made from the TEE, for what only answers there.
+    on_tee: bool,
 }
 
 #[async_trait::async_trait]
@@ -268,7 +270,30 @@ impl Middleware for HttpFixture {
             .collect();
         let (body, headers) = (self.dir.join(&name), self.dir.join(name + ".headers"));
         let io = reqwest_middleware::Error::middleware::<std::io::Error>;
-        if self.record {
+        if self.record && self.on_tee {
+            // curl on the TEE makes the request, and writes the answer where it is read from.
+            let run = || -> Result<(Vec<u8>, Vec<u8>)> {
+                let proxy = RemoteProxy::new(&test_tee().unwrap_or_default())?;
+                let sent = request.body().and_then(|body| body.as_bytes());
+                proxy.write("/tmp/teeware-request", sent.unwrap_or_default())?;
+                let mut curl = format!("curl -sf -X {} -o /tmp/teeware-body", request.method());
+                for (name, value) in request.headers() {
+                    curl += &format!(" -H '{name}: {}'", value.to_str().unwrap_or_default());
+                }
+                curl += " -D /tmp/teeware-headers --data-binary @/tmp/teeware-request";
+                proxy.execute_command(&format!("{curl} '{url}'"))?;
+                let headers = proxy.read("/tmp/teeware-headers")?;
+                // The first line says how it went: `HTTP/1.1 200 OK`.
+                match headers.split(|byte| *byte == b' ').nth(1) {
+                    Some([b'2', ..]) => Ok((headers, proxy.read("/tmp/teeware-body")?)),
+                    _ => Err(ProxyError::SshCommand(format!("no answer to {curl}"))),
+                }
+            };
+            let (lines, answer) = run().map_err(reqwest_middleware::Error::middleware)?;
+            std::fs::create_dir_all(&self.dir).map_err(io)?;
+            std::fs::write(&headers, lines).map_err(io)?;
+            std::fs::write(&body, answer).map_err(io)?;
+        } else if self.record {
             let response = next.run(request, extensions).await?.error_for_status()?;
             let lines: String = response
                 .headers()
@@ -315,6 +340,18 @@ pub fn new_test_http_client(dir: &str) -> ClientWithMiddleware {
     let fixture = HttpFixture {
         dir: dir.into(),
         record: test_tee().is_some(),
+        on_tee: false,
+    };
+    ClientBuilder::new(Client::new()).with(fixture).build()
+}
+
+/// The same, for what only answers inside the TEE, such as a host's metadata service: with
+/// [`test_tee`] each request is made there.
+pub fn new_test_tee_http_client(dir: &str) -> ClientWithMiddleware {
+    let fixture = HttpFixture {
+        dir: dir.into(),
+        record: test_tee().is_some(),
+        on_tee: true,
     };
     ClientBuilder::new(Client::new()).with(fixture).build()
 }
