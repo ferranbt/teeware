@@ -1,0 +1,21 @@
+[package]
+name = "teeware-measure"
+description = "The measurements of a boot: replays a firmware event log into PCR and RTMR values, and predicts what a firmware will measure"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+exclude = ["testdata"]
+
+[dependencies]
+thiserror.workspace = true
+ring = "0.17"
+
+[dev-dependencies]
+eyre.workspace = true
+teeware-test-support.workspace = true
+teeware-tss-client.workspace = true
+teeware-dcap.workspace = true
+teeware-tsm-configfs = { path = "../tsm-configfs" }

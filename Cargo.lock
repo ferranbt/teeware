@@ -1563,6 +1563,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "teeware-measure"
+version = "0.2.0"
+dependencies = [
+ "eyre",
+ "ring",
+ "teeware-dcap",
+ "teeware-test-support",
+ "teeware-tsm-configfs",
+ "teeware-tss-client",
+ "thiserror 2.0.12",
+]
+
+[[package]]
 name = "teeware-pcs-client"
 version = "0.2.0"
 dependencies = [

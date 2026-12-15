@@ -19,6 +19,7 @@ members = [
     "crates/pcs-client",
     "crates/tsm-configfs",
     "crates/test-support",
+    "crates/measure",
     "examples/gcp-attest",
 ]
 resolver = "2"
