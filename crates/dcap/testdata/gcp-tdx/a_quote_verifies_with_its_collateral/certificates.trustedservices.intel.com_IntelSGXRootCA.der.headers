@@ -1,0 +1,15 @@
+content-type: binary/octet-stream
+content-length: 294
+connection: keep-alive
+accept-ranges: bytes
+server: AmazonS3
+last-modified: Wed, 30 Sep 2026 07:01:36 GMT
+x-amz-version-id: _idSmllT3i3tkT.ZPCaB1IQvyc1dpNZC
+x-amz-server-side-encryption: AES256
+date: Tue, 15 Dec 2026 11:59:33 GMT
+etag: "a3d246a50122dbdb11caf9749a4fc40f"
+x-cache: Hit from cloudfront
+via: 1.1 82f8de96832f5f5bbd362a9f5a4f85ac.cloudfront.net (CloudFront)
+x-amz-cf-pop: HEL51-P8
+x-amz-cf-id: Dpk7MRN2ZMJ551nLhUJ3gwBk1vjAZjhpWRAhHvimh2cYtamREy_9RA==
+age: 43
