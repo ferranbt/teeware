@@ -4,6 +4,8 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
+use reqwest_middleware::{ClientBuilder, ClientWithMiddleware, Middleware, Next};
+
 use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_FIXED, RSA_PKCS1_2048_8192_SHA256};
 use x509_parser::prelude::{FromDer, GeneralName, ParsedExtension, X509Certificate};
 
@@ -13,7 +15,8 @@ use crate::{ensure, Attest, Error, PrimaryKey, Result, Signature, Transport, Tss
 /// Where a machine runs, for what differs from one infrastructure to another: where its TPM
 /// keeps the attestation key and the key's certificate.
 pub trait Platform {
-    /// Loads the machine's attestation key. Its handle is to be flushed when done.
+    /// The machine's attestation key, loaded if the TPM does not keep it. A handle that was
+    /// loaded is to be flushed when done.
     fn load_ak<T: Transport>(&self, client: &mut TssClient<T>) -> Result<PrimaryKey>;
 
     /// The certificate the platform issued for the attestation key, DER.
@@ -53,8 +56,11 @@ pub fn attest<T: Transport>(
             let quote = client.quote(key.handle, qualifying_data, algorithms::SHA256, pcrs)?;
             Ok((values, quote))
         });
-    // Whatever happened, the key does not stay loaded.
-    client.flush_context(key.handle)?;
+    // Whatever happened, a key that was loaded does not stay so: a transient handle starts
+    // with 0x80. One the TPM keeps stays.
+    if key.handle >> 24 == 0x80 {
+        client.flush_context(key.handle)?;
+    }
     let (values, quote) = quoted?;
     let mut pcrs = Vec::new();
     for (pcr, value) in values {
@@ -75,23 +81,8 @@ pub fn attest<T: Transport>(
 }
 
 impl Attestation {
-    /// The attestation key's certificate and those of its issuers up to the platform's root,
-    /// DER, in that order. The issuers' are fetched from where each certificate says its
-    /// issuer's is: this makes HTTP requests, and blocks.
-    ///
-    /// What is fetched is kept for as long as the process runs, by where it came from: only
-    /// the first call for a platform's issuers makes requests.
-    pub fn certificate_chain(&self) -> Result<Vec<Vec<u8>>> {
-        certificate_chain(&self.ak_certificate, |url| {
-            cached(&FETCHED, url, |url| {
-                let response = reqwest::blocking::get(url)?.error_for_status()?;
-                Ok::<_, reqwest::Error>(response.bytes()?.to_vec())
-            })
-        })
-    }
-
     /// Checks that this is the attestation of a machine of the platform whose root
-    /// certificate is `root` (DER), given the certificates of [`Self::certificate_chain`]:
+    /// certificate is `root` (DER), given the certificates of [`CertificateClient::chain`]:
     ///
     /// - the chain starts at the attestation key's certificate, ends at `root`, and each
     ///   certificate is signed by the next and valid today;
@@ -178,23 +169,43 @@ impl Attestation {
     }
 }
 
-/// The certificates [`Attestation::certificate_chain`] fetched, by their address.
-static FETCHED: Mutex<BTreeMap<String, Vec<u8>>> = Mutex::new(BTreeMap::new());
+/// The middleware of a [`CertificateClient`] by default: what was fetched, by its address, is
+/// answered from here the next time. A fetch that fails keeps nothing, and is made again.
+#[derive(Default)]
+struct Cache(Mutex<BTreeMap<String, Vec<u8>>>);
 
-/// What is at `url`: from `cache`, or from `fetch` and then kept there. A fetch that fails
-/// keeps nothing, and is made again the next time.
-fn cached<E>(
-    cache: &Mutex<BTreeMap<String, Vec<u8>>>,
-    url: &str,
-    fetch: impl FnOnce(&str) -> Result<Vec<u8>, E>,
-) -> Result<Vec<u8>, E> {
-    if let Some(kept) = cache.lock().unwrap().get(url) {
-        return Ok(kept.clone());
+#[async_trait::async_trait]
+impl Middleware for Cache {
+    async fn handle(
+        &self,
+        request: reqwest::Request,
+        extensions: &mut http::Extensions,
+        next: Next<'_>,
+    ) -> reqwest_middleware::Result<reqwest::Response> {
+        let url = request.url().to_string();
+        let kept = self.0.lock().unwrap().get(&url).cloned();
+        let body = match kept {
+            Some(body) => body,
+            // Not under the lock: a fetch can take long, and two at once only fetch twice.
+            None => {
+                let response = next.run(request, extensions).await?.error_for_status()?;
+                let body = response.bytes().await?.to_vec();
+                self.0.lock().unwrap().insert(url, body.clone());
+                body
+            }
+        };
+        Ok(http::Response::new(body).into())
     }
-    // Not under the lock: a fetch can take long, and two at once only fetch twice.
-    let fetched = fetch(url)?;
-    cache.lock().unwrap().insert(url.into(), fetched.clone());
-    Ok(fetched)
+}
+
+/// The certificate that the NV index `index` holds, DER, read as the owner. An index may be
+/// larger than its certificate: what is after it is left out.
+pub fn nv_certificate<T: Transport>(client: &mut TssClient<T>, index: u32) -> Result<Vec<u8>> {
+    let mut certificate = client.nv_read(crate::primitives::handles::OWNER, index)?;
+    let (rest, _) = X509Certificate::from_der(&certificate).map_err(Error::certificate)?;
+    let length = certificate.len() - rest.len();
+    certificate.truncate(length);
+    Ok(certificate)
 }
 
 /// Checks a chain of certificates (DER) up to `root`, and returns the public key the first
@@ -236,25 +247,52 @@ pub fn verify_chain(chain: &[Vec<u8>], root: &[u8]) -> Result<Vec<u8>> {
         .to_vec())
 }
 
-/// A chain is the leaf, an intermediate and a root: more is a loop.
+/// A chain is the leaf, one or two intermediates and a root: more is a loop.
 const LONGEST_CHAIN: usize = 4;
 
-/// The certificate `leaf` and those of its issuers up to a root, DER, in that order: `fetch`
-/// gets each from the address the certificate below it names.
-pub fn certificate_chain<E: std::fmt::Display>(
-    leaf: &[u8],
-    fetch: impl Fn(&str) -> Result<Vec<u8>, E>,
-) -> Result<Vec<Vec<u8>>> {
-    let mut chain = vec![leaf.to_vec()];
-    while let Some(url) = issuer_url(&chain[chain.len() - 1])? {
-        ensure!(
-            chain.len() < LONGEST_CHAIN,
-            Certificate,
-            "the certificate chain does not end"
-        );
-        chain.push(fetch(&url).map_err(Error::certificate)?);
+/// Fetches the certificates above an attestation key's, from where each certificate says
+/// its issuer's is.
+pub struct CertificateClient {
+    client: ClientWithMiddleware,
+}
+
+impl Default for CertificateClient {
+    /// One that keeps what it fetched, by where it came from, for as long as it lives: only
+    /// its first chain for a platform's issuers makes requests.
+    fn default() -> Self {
+        let client = ClientBuilder::new(reqwest::Client::new());
+        Self::new(client.with(Cache::default()).build())
     }
-    Ok(chain)
+}
+
+impl CertificateClient {
+    /// One that fetches with `client`, and whatever middleware it has.
+    pub fn new(client: ClientWithMiddleware) -> Self {
+        Self { client }
+    }
+
+    /// The certificate `leaf`, an attestation key's, and those of its issuers up to the
+    /// platform's root, DER, in that order.
+    pub async fn chain(&self, leaf: &[u8]) -> Result<Vec<Vec<u8>>> {
+        let mut chain = vec![leaf.to_vec()];
+        while let Some(url) = issuer_url(&chain[chain.len() - 1])? {
+            ensure!(
+                chain.len() < LONGEST_CHAIN,
+                Certificate,
+                "the certificate chain does not end"
+            );
+            let response = self.client.get(url).send().await;
+            let response = response.map_err(Error::certificate)?.error_for_status();
+            let fetched = response.map_err(Error::certificate)?.bytes().await;
+            let fetched = fetched.map_err(Error::certificate)?;
+            // Some platforms serve it as PEM.
+            chain.push(match x509_parser::pem::parse_x509_pem(&fetched) {
+                Ok((_, pem)) => pem.contents,
+                Err(_) => fetched.to_vec(),
+            });
+        }
+        Ok(chain)
+    }
 }
 
 /// Where a certificate says its issuer's certificate is, if it does: a root does not.
@@ -277,29 +315,53 @@ fn issuer_url(certificate: &[u8]) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// Answers a request with its address, but one to `down`, and counts them.
+    struct Fake(Arc<AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl Middleware for Fake {
+        async fn handle(
+            &self,
+            request: reqwest::Request,
+            _: &mut http::Extensions,
+            _: Next<'_>,
+        ) -> reqwest_middleware::Result<reqwest::Response> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            let status = match request.url().host_str() {
+                Some("down") => 503,
+                _ => 200,
+            };
+            let response = http::Response::builder().status(status);
+            let response = response.body(request.url().to_string());
+            Ok(response.unwrap().into())
+        }
+    }
 
     #[test]
-    fn what_was_fetched_is_not_fetched_again() {
-        let cache = Mutex::new(BTreeMap::new());
-        let fetches = Cell::new(0);
+    fn what_was_fetched_is_not_fetched_again() -> eyre::Result<()> {
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let client = ClientBuilder::new(reqwest::Client::new())
+            .with(Cache::default())
+            .with(Fake(fetches.clone()))
+            .build();
+        let runtime = tokio::runtime::Runtime::new()?;
         let fetch = |url: &str| {
-            fetches.set(fetches.get() + 1);
-            if url == "down" {
-                return Err("no answer");
-            }
-            Ok(url.as_bytes().to_vec())
+            runtime.block_on(async { eyre::Ok(client.get(url).send().await?.text().await?) })
         };
 
-        assert_eq!(cached(&cache, "a", fetch), Ok(b"a".to_vec()));
-        assert_eq!(cached(&cache, "a", fetch), Ok(b"a".to_vec()));
-        assert_eq!(fetches.get(), 1);
+        assert_eq!(fetch("http://a/")?, "http://a/");
+        assert_eq!(fetch("http://a/")?, "http://a/");
+        assert_eq!(fetches.load(Ordering::Relaxed), 1);
         // Each address is its own.
-        assert_eq!(cached(&cache, "b", fetch), Ok(b"b".to_vec()));
-        assert_eq!(fetches.get(), 2);
+        assert_eq!(fetch("http://b/")?, "http://b/");
+        assert_eq!(fetches.load(Ordering::Relaxed), 2);
         // A failure is not kept.
-        assert_eq!(cached(&cache, "down", fetch), Err("no answer"));
-        assert_eq!(cached(&cache, "down", fetch), Err("no answer"));
-        assert_eq!(fetches.get(), 4);
+        assert!(fetch("http://down/").is_err());
+        assert!(fetch("http://down/").is_err());
+        assert_eq!(fetches.load(Ordering::Relaxed), 4);
+        Ok(())
     }
 }

@@ -1,0 +1,16 @@
+content-type: application/octet-stream
+content-md5: ag/8it6DFW8aOu1AW5Ytow==
+last-modified: Fri, 20 Oct 2023 23:11:59 GMT
+etag: 0x8DBD1C1F69698F9
+x-ms-request-id: fd40a833-601e-001e-4bc9-8cd5fa000000
+x-ms-version: 2009-09-19
+x-ms-lease-status: unlocked
+x-ms-blob-type: BlockBlob
+date: Tue, 15 Dec 2026 19:36:58 GMT
+content-length: 2066
+connection: keep-alive
+tls_version: UNKNOWN
+ms-cv: CASMicrosoftCV7dbfaa72.0
+ms-cv-esi: CASMicrosoftCV7dbfaa72.0
+x-edgescape-location: country_code=DE
+x-rtag: OneRoute_Default

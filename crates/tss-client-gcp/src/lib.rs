@@ -6,17 +6,22 @@
 //! are those of a VM on Compute Engine:
 //!
 //! ```no_run
-//! use teeware_tss_client::{attest, DeviceTransport, TssClient};
+//! use teeware_tss_client::{attest, CertificateClient, DeviceTransport, TssClient};
 //! use teeware_tss_client_gcp::{AkAlgorithm, AK_ROOT};
 //!
+//! # async fn example() -> Result<(), teeware_tss_client_gcp::Error> {
 //! let mut client = TssClient::new(DeviceTransport::default());
 //! let attestation = attest(&mut client, &AkAlgorithm::Ecc, b"a nonce", &[0, 7])?;
-//! attestation.verify(&attestation.certificate_chain()?, AK_ROOT)?;
-//! # Ok::<(), teeware_tss_client_gcp::Error>(())
+//! let chain = CertificateClient::default().chain(&attestation.ak_certificate).await?;
+//! attestation.verify(&chain, AK_ROOT)?;
+//! # Ok(())
+//! # }
 //! ```
 
 pub use teeware_tss_client::Error;
-use teeware_tss_client::{handles, Platform, PrimaryKey, Result, Transport, TssClient};
+use teeware_tss_client::{
+    handles, nv_certificate, Platform, PrimaryKey, Result, Transport, TssClient,
+};
 use x509_parser::der_parser::parse_der;
 use x509_parser::oid_registry::Oid;
 use x509_parser::prelude::{FromDer, X509Certificate};
@@ -59,12 +64,7 @@ impl Platform for AkAlgorithm {
     }
 
     fn ak_certificate<T: Transport>(&self, client: &mut TssClient<T>) -> Result<Vec<u8>> {
-        let mut certificate = client.nv_read(handles::OWNER, self.certificate_index())?;
-        // The index may be larger than the certificate: keep the certificate it starts with.
-        let (rest, _) = X509Certificate::from_der(&certificate).map_err(Error::certificate)?;
-        let length = certificate.len() - rest.len();
-        certificate.truncate(length);
-        Ok(certificate)
+        nv_certificate(client, self.certificate_index())
     }
 }
 
@@ -121,7 +121,7 @@ impl Instance {
 mod tests {
     use super::*;
     use teeware_tss_client::{
-        algorithms, attest, certificate_chain, new_test_tss_client, testdata_dir, verify_chain,
+        algorithms, attest, new_test_tss_client, testdata_dir, verify_chain, CertificateClient,
         Signature,
     };
 
@@ -137,22 +137,16 @@ mod tests {
         certificate.public_key().subject_public_key.data.to_vec()
     }
 
-    /// What [`certificate_chain`] fetches with, for a test whose fixture is the folder `dir`.
-    fn fetch(dir: &str) -> impl Fn(&str) -> eyre::Result<Vec<u8>> {
-        let client = teeware_test_support::new_test_http_client(dir);
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        move |url| {
-            runtime.block_on(async {
-                let response = client.get(url).send().await?.error_for_status()?;
-                Ok(response.bytes().await?.to_vec())
-            })
-        }
+    /// The chain of `leaf`, for a test whose fixture is the folder `dir`.
+    fn chain_of(dir: &str, leaf: &[u8]) -> eyre::Result<Vec<Vec<u8>>> {
+        let client = CertificateClient::new(teeware_test_support::new_test_http_client(dir));
+        Ok(tokio::runtime::Runtime::new()?.block_on(client.chain(leaf))?)
     }
 
     fn an_attestation_verifies(dir: &str, algorithm: AkAlgorithm) -> eyre::Result<()> {
         let mut client = new_test_tss_client(dir)?;
         let attestation = attest(&mut client, &algorithm, &QUALIFYING_DATA, &PCRS)?;
-        let chain = certificate_chain(&attestation.ak_certificate, fetch(dir))?;
+        let chain = chain_of(dir, &attestation.ak_certificate)?;
         attestation.verify(&chain, AK_ROOT)?;
 
         // It is for the data asked, of the PCRs asked, by the kind of key asked.
@@ -212,7 +206,7 @@ mod tests {
     fn a_chain_ends_at_googles_root() -> eyre::Result<()> {
         let dir = testdata_dir!();
         let leaf = AkAlgorithm::Rsa.ak_certificate(&mut new_test_tss_client(&dir)?)?;
-        let chain = certificate_chain(&leaf, fetch(&dir))?;
+        let chain = chain_of(&dir, &leaf)?;
         assert_eq!(verify_chain(&chain, AK_ROOT)?, key_of(&leaf));
 
         // Not without the root, not out of order, and not with a certificate changed.
@@ -230,17 +224,12 @@ mod tests {
         let dir = testdata_dir!();
         let leaf = AkAlgorithm::Rsa.ak_certificate(&mut new_test_tss_client(&dir)?)?;
         // The certificate, one of Google's above it, and the root.
-        let chain = certificate_chain(&leaf, fetch(&dir))?;
+        let chain = chain_of(&dir, &leaf)?;
         assert_eq!(chain.len(), 3);
         assert_eq!((&chain[0], &chain[2][..]), (&leaf, AK_ROOT));
 
-        // A fetch that fails fails the chain, and so does a chain that never ends. The root
-        // names no issuer: nothing is fetched for it.
-        let nothing = |url: &str| Err(eyre::eyre!("no network for {url}"));
-        assert!(certificate_chain(&leaf, nothing).is_err());
-        assert_eq!(certificate_chain(AK_ROOT, nothing)?, [AK_ROOT]);
-        let again = |_: &str| Ok::<_, Error>(chain[1].clone());
-        assert!(certificate_chain(&leaf, again).is_err());
+        // The root names no issuer: nothing is fetched for it.
+        assert_eq!(chain_of(&dir, AK_ROOT)?, [AK_ROOT]);
         Ok(())
     }
 }

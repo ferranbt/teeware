@@ -1,0 +1,17 @@
+date: Tue, 15 Dec 2026 19:25:10 GMT
+content-type: application/octet-stream
+content-length: 1710
+connection: keep-alive
+vary: Accept-Encoding
+last-modified: Thu, 07 Aug 2025 05:25:30 GMT
+etag: 0x8DDD572D390889C
+x-ms-request-id: e060bd9b-201e-0043-0ac9-8cf6e5000000
+x-ms-version: 2009-09-19
+x-ms-lease-status: unlocked
+x-ms-blob-type: BlockBlob
+x-azure-ref: 20261215T192510Z-r167bb75b57sqmr8hC1AMSnqwg00000004z00000000016tb
+x-cache: TCP_HIT
+cache-control: public, max-age=14400
+x-fd-int-roxy-purgeid: 0
+x-cache-info: L1_T2
+accept-ranges: bytes
