@@ -1549,6 +1549,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "teeware-kds-client"
+version = "0.2.0"
+dependencies = [
+ "eyre",
+ "reqwest",
+ "reqwest-middleware",
+ "teeware-sev-snp",
+ "teeware-test-support",
+ "teeware-tsm-configfs",
+ "tokio",
+ "x509-parser",
+]
+
+[[package]]
 name = "teeware-pcs-client"
 version = "0.2.0"
 dependencies = [
@@ -1560,6 +1574,18 @@ dependencies = [
  "teeware-tsm-configfs",
  "tokio",
  "urlencoding",
+ "x509-parser",
+]
+
+[[package]]
+name = "teeware-sev-snp"
+version = "0.2.0"
+dependencies = [
+ "eyre",
+ "ring",
+ "teeware-test-support",
+ "teeware-tsm-configfs",
+ "thiserror 2.0.12",
  "x509-parser",
 ]
 
@@ -1608,7 +1634,16 @@ dependencies = [
 name = "teeware-tss-client-azure"
 version = "0.2.0"
 dependencies = [
+ "base64",
  "eyre",
+ "reqwest",
+ "reqwest-middleware",
+ "ring",
+ "serde_json",
+ "teeware-dcap",
+ "teeware-kds-client",
+ "teeware-pcs-client",
+ "teeware-sev-snp",
  "teeware-test-support",
  "teeware-tss-client",
  "tokio",
