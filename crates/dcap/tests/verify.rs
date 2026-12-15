@@ -1,8 +1,8 @@
 //! A quote against everything Intel published for it when it was taken, at once. See
 //! `support`.
 
-use dcap::{Collateral, Error, Quote, TcbStatus};
-use test_support::testdata_dir;
+use teeware_dcap::{Collateral, Error, Quote, TcbStatus};
+use teeware_test_support::testdata_dir;
 
 mod support;
 use support::QUARTER;

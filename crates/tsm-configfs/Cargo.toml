@@ -1,14 +1,16 @@
 [package]
-name = "tsm-configfs"
+name = "teeware-tsm-configfs"
+description = "TDX quotes from the Linux kernel's configfs TSM interface"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
+exclude = ["testdata"]
 
 [dependencies]
 rand = "0.8"
 
 eyre.workspace = true
-test-support.workspace = true
+teeware-test-support.workspace = true

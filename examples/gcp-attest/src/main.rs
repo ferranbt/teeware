@@ -1,8 +1,8 @@
 //! Attests the VM this runs on, and checks the attestation as a verifier would. See the
 //! README of this example.
 
-use tss_client::{attest, DeviceTransport, TssClient};
-use tss_client_gcp::{AkAlgorithm, Instance, AK_ROOT};
+use teeware_tss_client::{attest, DeviceTransport, TssClient};
+use teeware_tss_client_gcp::{AkAlgorithm, Instance, AK_ROOT};
 
 fn main() -> eyre::Result<()> {
     // What the quote is for: a verifier's nonce, so that an old quote cannot be replayed.

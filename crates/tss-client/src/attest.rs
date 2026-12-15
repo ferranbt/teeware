@@ -1,6 +1,6 @@
 //! What a TPM signs and how it signs it.
 
-use tss_serde::{Tpm2b, TssDeserialize, TssError, TssReader, TssSerialize};
+use teeware_tss_serde::{Tpm2b, TssDeserialize, TssError, TssReader, TssSerialize};
 
 use crate::primitives::algorithms;
 

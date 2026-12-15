@@ -1,8 +1,8 @@
 //! A quote of a real trust domain: a Confidential VM (TDX), asked for a quote through the
 //! kernel. See `support`.
 
-use dcap::{Error, Quote, INTEL_SGX_ROOT_CA};
-use test_support::testdata_dir;
+use teeware_dcap::{Error, Quote, INTEL_SGX_ROOT_CA};
+use teeware_test_support::testdata_dir;
 
 mod support;
 

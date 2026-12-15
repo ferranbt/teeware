@@ -4,7 +4,7 @@
 //! to/from the binary format used by TPM (Trusted Platform Module) via TSS.
 
 // Re-export the derive macros
-pub use tss_serde_derive::{TssDeserialize, TssSerialize};
+pub use teeware_tss_serde_derive::{TssDeserialize, TssSerialize};
 
 /// A reader that consumes bytes from a buffer, tracking position automatically
 #[derive(Debug)]

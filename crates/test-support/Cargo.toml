@@ -1,5 +1,6 @@
 [package]
-name = "test-support"
+name = "teeware-test-support"
+description = "Test support for teeware: a shell on a remote TEE over SSH, and fixtures recorded from it"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

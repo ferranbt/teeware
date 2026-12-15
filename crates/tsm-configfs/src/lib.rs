@@ -1,7 +1,7 @@
 //! Simple TSM ConfigFS interface
 //!
 //! ```no_run
-//! use tsm_configfs::TsmClient;
+//! use teeware_tsm_configfs::TsmClient;
 //!
 //! let tsm = TsmClient::new().unwrap();
 //! let report = tsm.get_report([0; 64]).unwrap();
@@ -11,7 +11,7 @@
 use rand::Rng;
 use std::fs;
 use std::path::{Path, PathBuf};
-use test_support::RemoteProxy;
+use teeware_test_support::RemoteProxy;
 
 const TSM_BASE_PATH: &str = "/sys/kernel/config/tsm/report";
 
@@ -137,7 +137,7 @@ impl Fs for FixtureFs {
 /// With `TEEWARE_TEE=user@host` it asks that machine's kernel, over SSH, and every file it
 /// reads is written to `dir`. Without it the client reads those.
 pub fn new_test_tsm_client(dir: &str) -> Result<TsmClient<FixtureFs>> {
-    let remote = match test_support::test_tee() {
+    let remote = match teeware_test_support::test_tee() {
         Some(host) => Some(RemoteFs::new(&host)?),
         None => None,
     };
@@ -226,7 +226,7 @@ mod tests {
 
     #[test]
     fn a_report_is_taken() -> eyre::Result<()> {
-        let client = new_test_tsm_client(&test_support::testdata_dir!())?;
+        let client = new_test_tsm_client(&teeware_test_support::testdata_dir!())?;
         assert_eq!(client.get_provider()?, "tdx_guest");
         let report = client.get_report([0x42; 64])?;
         // The report holds what it was asked for.

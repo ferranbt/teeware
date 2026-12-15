@@ -1,11 +1,13 @@
 [package]
-name = "dcap"
+name = "teeware-dcap"
+description = "Verification of Intel TDX quotes (DCAP) against Intel's collateral"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
+exclude = ["testdata"]
 
 [dependencies]
 eyre.workspace = true
@@ -19,7 +21,7 @@ chrono = { version = "0.4", features = ["serde"] }
 
 [dev-dependencies]
 # The tests take their quote and Intel's collateral with these: see tests/support.
-pcs-client = { path = "../pcs-client" }
-tsm-configfs = { path = "../tsm-configfs" }
-test-support.workspace = true
+teeware-pcs-client = { path = "../pcs-client" }
+teeware-tsm-configfs = { path = "../tsm-configfs" }
+teeware-test-support.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread"] }

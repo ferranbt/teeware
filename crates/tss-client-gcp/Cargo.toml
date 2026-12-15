@@ -1,18 +1,19 @@
 [package]
-name = "tss-client-gcp"
-description = "What is specific to Google Compute Engine's vTPM"
+name = "teeware-tss-client-gcp"
+description = "Google Compute Engine's vTPM for tss-client: its attestation key and certificate"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
+exclude = ["testdata"]
 
 [dependencies]
 eyre.workspace = true
-tss-client = { path = "../tss-client" }
+teeware-tss-client = { path = "../tss-client", version = "0.1.0" }
 x509-parser = "0.17.0"
 
 [dev-dependencies]
-test-support.workspace = true
+teeware-test-support.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread"] }

@@ -8,7 +8,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 
 use base64::prelude::*;
-use test_support::RemoteProxy;
+use teeware_test_support::RemoteProxy;
 
 use crate::{Transport, TssClient};
 
@@ -271,7 +271,7 @@ macro_rules! new_test_tss_client {
 /// that file, and must send exactly the commands that were recorded.
 pub fn new_test_tss_client(dir: &str) -> eyre::Result<TssClient<Fixture>> {
     let transcript = Path::new(dir).join("tpm.txt");
-    Ok(TssClient::new(match test_support::test_tee() {
+    Ok(TssClient::new(match teeware_test_support::test_tee() {
         Some(host) => Fixture::Record(Recorder::new(SshTransport::connect(&host)?), transcript),
         None => Fixture::Replay(Replay::new(&std::fs::read_to_string(transcript)?)?),
     }))

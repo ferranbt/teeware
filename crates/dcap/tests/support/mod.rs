@@ -9,8 +9,8 @@
 
 use std::time::{Duration, SystemTime};
 
-use dcap::{Collateral, Quote};
-use pcs_client::PCSClient;
+use teeware_dcap::{Collateral, Quote};
+use teeware_pcs_client::PCSClient;
 
 /// What the quotes are asked to be of.
 pub const REPORT_DATA: [u8; 64] = [0x42; 64];
@@ -28,19 +28,19 @@ pub struct Recorded {
 
 /// The test's quote alone.
 pub fn quote(dir: &str) -> eyre::Result<Vec<u8>> {
-    let client = tsm_configfs::new_test_tsm_client(dir)?;
+    let client = teeware_tsm_configfs::new_test_tsm_client(dir)?;
     Ok(client.get_report(REPORT_DATA)?)
 }
 
 /// When the test's quote was taken: its certificates are valid then.
 pub fn taken(dir: &str) -> eyre::Result<SystemTime> {
-    Ok(test_support::test_now(dir)?)
+    Ok(teeware_test_support::test_now(dir)?)
 }
 
 /// The test's quote and collateral.
 pub fn recorded(dir: &str) -> eyre::Result<Recorded> {
     let quote = quote(dir)?;
-    let client = PCSClient::new(test_support::new_test_http_client(dir));
+    let client = PCSClient::new(teeware_test_support::new_test_http_client(dir));
     let collateral = tokio::runtime::Runtime::new()?
         .block_on(client.get_tdx_collateral(&Quote::parse(&quote)?))?;
     Ok(Recorded {

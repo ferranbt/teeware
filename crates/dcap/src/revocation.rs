@@ -101,17 +101,18 @@ mod tests {
     /// A certificate the list names is revoked: the list's own first entry.
     #[test]
     fn a_listed_certificate_is_revoked() -> eyre::Result<()> {
-        let dir = test_support::testdata_dir!();
-        let quote = tsm_configfs::new_test_tsm_client(&dir)?.get_report([0x42; 64])?;
+        let dir = teeware_test_support::testdata_dir!();
+        let quote = teeware_tsm_configfs::new_test_tsm_client(&dir)?.get_report([0x42; 64])?;
         let quote = Quote::parse(&quote)?;
         let issuer = &quote.signature.pck_certificates[1];
         let ca = match quote.pck_ca()? {
-            crate::PckCa::Platform => pcs_client::CaType::Platform,
-            crate::PckCa::Processor => pcs_client::CaType::Processor,
+            crate::PckCa::Platform => teeware_pcs_client::CaType::Platform,
+            crate::PckCa::Processor => teeware_pcs_client::CaType::Processor,
         };
-        let client = pcs_client::PCSClient::new(test_support::new_test_http_client(&dir));
+        let client =
+            teeware_pcs_client::PCSClient::new(teeware_test_support::new_test_http_client(&dir));
         let pck_crl = tokio::runtime::Runtime::new()?.block_on(client.get_pck_clr(ca))?;
-        let now = test_support::test_now(&dir)?;
+        let now = teeware_test_support::test_now(&dir)?;
 
         let (_, crl) = CertificateRevocationList::from_der(&pck_crl).unwrap();
         let listed = crl.iter_revoked_certificates().next().unwrap().raw_serial();

@@ -2,8 +2,8 @@
 //! them out when the quote was taken: its root's, and that of the authority that issued the
 //! platform's certificate. See `support`.
 
-use dcap::{Error, Quote};
-use test_support::testdata_dir;
+use teeware_dcap::{Error, Quote};
+use teeware_test_support::testdata_dir;
 
 mod support;
 use support::QUARTER;

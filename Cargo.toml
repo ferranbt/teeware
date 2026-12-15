@@ -2,7 +2,7 @@
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.86"
-license = "MPL-2"
+license = "MPL-2.0"
 homepage = "https://github.com/ferranbt/teeware"
 repository = "https://github.com/ferranbt/teeware"
 
@@ -25,6 +25,6 @@ eyre = "0.6"
 tracing = "0.1"
 thiserror = "2.0.10"
 
-tss-serde = { path = "crates/tss-serde" }
-tss-serde-derive = { path = "crates/tss-serde-derive" }
-test-support = { path = "crates/test-support" }
+teeware-tss-serde = { path = "crates/tss-serde", version = "0.1.0" }
+teeware-tss-serde-derive = { path = "crates/tss-serde-derive", version = "0.1.0" }
+teeware-test-support = { path = "crates/test-support", version = "0.1.0" }
