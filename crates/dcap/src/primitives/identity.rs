@@ -1,6 +1,10 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use super::tcb_info::TcbStatus;
+
+/// The identity as Intel's service hands it out, with its signature.
+#[cfg(test)]
 #[derive(Debug, Serialize, Deserialize)]
 pub struct EnclaveIdentityV2 {
     #[serde(rename = "enclaveIdentity")]
@@ -43,15 +47,7 @@ pub struct TcbLevel {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Tcb {
-    pub isvsvn: u32,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-pub enum TcbStatus {
-    UpToDate,
-    OutOfDate,
-    Revoked,
+    pub isvsvn: u16,
 }
 
 #[cfg(test)]

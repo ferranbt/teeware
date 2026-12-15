@@ -2,19 +2,21 @@
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.86"
-license = "MIT OR Apache-2.0"
-homepage = "https://github.com/flashbots/teeware"
-repository = "https://github.com/flashbots/teeware"
+license = "MPL-2"
+homepage = "https://github.com/ferranbt/teeware"
+repository = "https://github.com/ferranbt/teeware"
 
 [workspace]
 members = [
     "crates/dcap",
     "crates/tss-client",
+    "crates/tss-client-gcp",
     "crates/tss-serde",
     "crates/tss-serde-derive",
     "crates/pcs-client",
     "crates/tsm-configfs",
-    "crates/remote-fs-proxy",
+    "crates/test-support",
+    "examples/gcp-attest",
 ]
 resolver = "2"
 
@@ -25,4 +27,4 @@ thiserror = "2.0.10"
 
 tss-serde = { path = "crates/tss-serde" }
 tss-serde-derive = { path = "crates/tss-serde-derive" }
-remote-fs-proxy = { path = "crates/remote-fs-proxy" }
+test-support = { path = "crates/test-support" }

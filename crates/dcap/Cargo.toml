@@ -9,7 +9,17 @@ repository.workspace = true
 
 [dependencies]
 eyre.workspace = true
+thiserror.workspace = true
+ring = "0.17"
+x509-parser = { version = "0.17.0", features = ["verify"] }
 
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = { version = "1.0", features = ["raw_value"] }
 chrono = { version = "0.4", features = ["serde"] }
+
+[dev-dependencies]
+# The tests take their quote and Intel's collateral with these: see tests/support.
+pcs-client = { path = "../pcs-client" }
+tsm-configfs = { path = "../tsm-configfs" }
+test-support.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread"] }

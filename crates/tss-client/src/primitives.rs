@@ -1,9 +1,41 @@
-use tss_serde::{TssDeserialize, TssError, TssSerialize};
+use tss_serde::{Tpm2b, Tpm2bOf, TssDeserialize, TssError, TssSerialize};
+
+use crate::PcrSelection;
 
 pub mod commands {
+    pub const CREATE_PRIMARY: u32 = 0x00000131;
+    pub const DICTIONARY_ATTACK_LOCK_RESET: u32 = 0x00000139;
     pub const STARTUP: u32 = 0x00000144;
+    pub const NV_READ: u32 = 0x0000014E;
+    pub const QUOTE: u32 = 0x00000158;
+    pub const FLUSH_CONTEXT: u32 = 0x00000165;
+    pub const NV_READ_PUBLIC: u32 = 0x00000169;
     pub const GET_CAPABILITY: u32 = 0x0000017A;
     pub const READ_PCR: u32 = 0x0000017E;
+    pub const PCR_EXTEND: u32 = 0x00000182;
+}
+
+/// Algorithm identifiers (`TPM_ALG_ID`).
+pub mod algorithms {
+    pub const RSA: u16 = 0x0001;
+    pub const SHA1: u16 = 0x0004;
+    pub const SHA256: u16 = 0x000B;
+    pub const SHA384: u16 = 0x000C;
+    pub const NULL: u16 = 0x0010;
+    pub const RSASSA: u16 = 0x0014;
+    pub const RSAPSS: u16 = 0x0016;
+    pub const ECDSA: u16 = 0x0018;
+    pub const ECC: u16 = 0x0023;
+}
+
+/// Permanent handles (`TPM_RH`).
+pub mod handles {
+    pub const OWNER: u32 = 0x40000001;
+    /// The session that authorizes with a password.
+    pub const PASSWORD_SESSION: u32 = 0x40000009;
+    pub const LOCKOUT: u32 = 0x4000000A;
+    pub const ENDORSEMENT: u32 = 0x4000000B;
+    pub const PLATFORM: u32 = 0x4000000C;
 }
 
 pub mod capabilities {
@@ -126,48 +158,157 @@ impl TssDeserialize for CapabilitiesResponse {
     }
 }
 
-pub struct ReadPcrCommand {
-    pub hash: u16,
-    pub pcr_index: Vec<u32>,
+/// A session that authorizes a command (`TPMS_AUTH_COMMAND`).
+#[derive(Debug, Clone, TssSerialize)]
+pub struct AuthCommand {
+    pub session: u32,
+    pub nonce: Tpm2b,
+    pub attributes: u8,
+    pub auth: Tpm2b,
 }
 
-impl TssSerialize for ReadPcrCommand {
-    fn to_tss_bytes(&self) -> Vec<u8> {
-        let mut buffer = Vec::new();
-
-        if self.pcr_index.is_empty() {
-            // If no PCRs selected, write count of 0
-            buffer.extend_from_slice(&0u32.to_tss_bytes());
-            return buffer;
+impl AuthCommand {
+    /// The password session, with an empty password.
+    pub fn empty_password() -> Self {
+        Self {
+            session: handles::PASSWORD_SESSION,
+            nonce: Tpm2b::default(),
+            attributes: 0,
+            auth: Tpm2b::default(),
         }
-
-        // Write hash algorithm
-        buffer.extend_from_slice(&self.hash.to_tss_bytes());
-
-        // Write size of PCR select (3 bytes for up to 24 PCRs)
-        const SIZE_OF_PCR_SELECT: u8 = 3;
-        buffer.push(SIZE_OF_PCR_SELECT);
-
-        // Create PCR bitmask
-        let mut pcr_mask = [0u8; SIZE_OF_PCR_SELECT as usize];
-
-        for &pcr_index in &self.pcr_index {
-            if pcr_index >= 8 * SIZE_OF_PCR_SELECT as u32 {
-                panic!(
-                    "PCR index {} is out of range (exceeds maximum value {})",
-                    pcr_index,
-                    8 * SIZE_OF_PCR_SELECT as u32 - 1
-                );
-            }
-
-            let byte_num = (pcr_index / 8) as usize;
-            let bit_pos = pcr_index % 8;
-            pcr_mask[byte_num] |= 1 << bit_pos;
-        }
-
-        // Write the PCR mask
-        buffer.extend_from_slice(&pcr_mask);
-
-        buffer
     }
+}
+
+/// A digest and the algorithm that made it (`TPMT_HA`). The algorithm gives the size.
+#[derive(Debug, Clone)]
+pub struct TaggedDigest {
+    pub algorithm: u16,
+    pub digest: Vec<u8>,
+}
+
+impl TssSerialize for TaggedDigest {
+    fn to_tss_bytes(&self) -> Vec<u8> {
+        [&self.algorithm.to_be_bytes()[..], &self.digest].concat()
+    }
+}
+
+/// What `TPM2_PCR_Read` answers.
+#[derive(Debug, TssDeserialize)]
+pub struct PcrReadResponse {
+    pub update_counter: u32,
+    /// Those of the PCRs asked that were read.
+    pub selection: Vec<PcrSelection>,
+    /// Their values, in the selection's order.
+    pub digests: Vec<Tpm2b>,
+}
+
+/// The public area of an NV index (`TPMS_NV_PUBLIC`).
+#[derive(Debug, Clone, TssDeserialize)]
+pub struct NvPublic {
+    pub index: u32,
+    pub name_algorithm: u16,
+    pub attributes: u32,
+    pub auth_policy: Tpm2b,
+    pub data_size: u16,
+}
+
+/// What `TPM2_NV_ReadPublic` answers.
+#[derive(Debug, TssDeserialize)]
+pub struct NvReadPublicResponse {
+    pub public: Tpm2bOf<NvPublic>,
+    pub name: Tpm2b,
+}
+
+/// The parameters of `TPM2_NV_Read`.
+#[derive(Debug, TssSerialize)]
+pub struct NvReadParameters {
+    pub size: u16,
+    pub offset: u16,
+}
+
+/// What a new key is given beside its public area (`TPMS_SENSITIVE_CREATE`).
+#[derive(Debug, Default, TssSerialize)]
+pub struct SensitiveCreate {
+    pub user_auth: Tpm2b,
+    pub data: Tpm2b,
+}
+
+/// The parameters of `TPM2_CreatePrimary`.
+#[derive(Debug, TssSerialize)]
+pub struct CreatePrimaryParameters {
+    pub sensitive: Tpm2bOf<SensitiveCreate>,
+    /// A `TPMT_PUBLIC`, encoded: see [`Public`].
+    pub public: Tpm2b,
+    pub outside_info: Tpm2b,
+    pub creation_pcr: Vec<PcrSelection>,
+}
+
+/// The parameters of `TPM2_Quote`.
+#[derive(Debug, TssSerialize)]
+pub struct QuoteParameters {
+    pub qualifying_data: Tpm2b,
+    pub scheme: Scheme,
+    pub pcrs: Vec<PcrSelection>,
+}
+
+/// What `TPM2_Quote` answers, as the TPM encoded it.
+#[derive(Debug, Clone)]
+pub struct Quote {
+    /// What was signed: a `TPMS_ATTEST`. See [`crate::Attest`].
+    pub attest: Vec<u8>,
+    /// A `TPMT_SIGNATURE`. See [`crate::Signature`].
+    pub signature: Vec<u8>,
+}
+
+impl TssDeserialize for Quote {
+    fn from_tss_reader(reader: &mut tss_serde::TssReader) -> Result<Self, TssError> {
+        Ok(Self {
+            attest: Tpm2b::from_tss_reader(reader)?.0,
+            signature: reader.read_bytes(reader.remaining())?,
+        })
+    }
+}
+
+/// A signing scheme and its hash (`TPMT_SIG_SCHEME`, `TPMT_RSA_SCHEME`). `Null` is the key's
+/// own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, TssSerialize, TssDeserialize)]
+#[tss(selector = u16)]
+pub enum Scheme {
+    #[tss(selector = algorithms::NULL)]
+    Null,
+    #[tss(selector = algorithms::RSASSA)]
+    Rsassa(u16),
+    #[tss(selector = algorithms::RSAPSS)]
+    Rsapss(u16),
+    #[tss(selector = algorithms::ECDSA)]
+    Ecdsa(u16),
+}
+
+/// The symmetric algorithm that protects a key's children (`TPMT_SYM_DEF_OBJECT`): none, for
+/// a key that has no children.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, TssSerialize, TssDeserialize)]
+#[tss(selector = u16)]
+pub enum Symmetric {
+    #[tss(selector = algorithms::NULL)]
+    Null,
+}
+
+/// A key's public area (`TPMT_PUBLIC`): as a template, the key to create.
+#[derive(Debug, Clone, PartialEq, Eq, TssSerialize, TssDeserialize)]
+#[tss(selector = u16)]
+pub enum Public {
+    #[tss(selector = algorithms::RSA)]
+    Rsa {
+        name_algorithm: u16,
+        /// `TPMA_OBJECT`.
+        attributes: u32,
+        auth_policy: Tpm2b,
+        symmetric: Symmetric,
+        scheme: Scheme,
+        key_bits: u16,
+        /// Zero is the default, 65537.
+        exponent: u32,
+        /// The modulus: empty in a template, for the TPM to choose the key.
+        modulus: Tpm2b,
+    },
 }

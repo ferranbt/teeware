@@ -1,7 +1,7 @@
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
-use syn::{parse_macro_input, Data, DeriveInput, Fields, Ident, Type};
+use syn::{parse_macro_input, Attribute, Data, DataEnum, DeriveInput, Expr, Fields, Ident, Type};
 
 /// Derive macro for TSS serialization
 #[proc_macro_derive(TssSerialize, attributes(tss))]
@@ -25,7 +25,108 @@ pub fn derive_tss_deserialize(input: TokenStream) -> TokenStream {
     }
 }
 
+/// `#[tss(selector = ...)]` of an enum (the selector's type) or of a variant (its value).
+fn selector<T: syn::parse::Parse>(
+    attributes: &[Attribute],
+    on: &dyn quote::ToTokens,
+) -> syn::Result<T> {
+    let mut selector = None;
+    for attribute in attributes.iter().filter(|a| a.path().is_ident("tss")) {
+        attribute.parse_nested_meta(|meta| {
+            if !meta.path.is_ident("selector") {
+                return Err(meta.error("expected `selector = ...`"));
+            }
+            selector = Some(meta.value()?.parse()?);
+            Ok(())
+        })?;
+    }
+    selector.ok_or_else(|| syn::Error::new_spanned(on, "missing #[tss(selector = ...)]"))
+}
+
+/// The variants of an enum that is a selector and then what the selector says (a `TPMU`
+/// union after the field that selects in it): each variant's selector, the pattern that
+/// binds its fields, and the fields' bindings.
+fn variants(data: &DataEnum) -> syn::Result<Vec<(Expr, TokenStream2, Vec<Ident>)>> {
+    data.variants
+        .iter()
+        .map(|variant| {
+            let name = &variant.ident;
+            let bindings: Vec<Ident> = (0..variant.fields.len())
+                .map(|i| format_ident!("field_{}", i))
+                .collect();
+            let pattern = match &variant.fields {
+                Fields::Named(fields) => {
+                    let names = fields.named.iter().map(|field| &field.ident);
+                    quote! { Self::#name { #(#names: #bindings),* } }
+                }
+                Fields::Unnamed(_) => quote! { Self::#name(#(#bindings),*) },
+                Fields::Unit => quote! { Self::#name },
+            };
+            Ok((selector(&variant.attrs, variant)?, pattern, bindings))
+        })
+        .collect()
+}
+
+fn generate_enum_serialize_impl(input: &DeriveInput, data: &DataEnum) -> syn::Result<TokenStream2> {
+    let name = &input.ident;
+    let selector_type: Type = selector(&input.attrs, input)?;
+    let arms = variants(data)?.into_iter().map(|(selector, pattern, bindings)| {
+        quote! {
+            #pattern => {
+                let selector: #selector_type = #selector;
+                buffer.extend_from_slice(&::tss_serde::TssSerialize::to_tss_bytes(&selector));
+                #(buffer.extend_from_slice(&::tss_serde::TssSerialize::to_tss_bytes(#bindings));)*
+            }
+        }
+    });
+    Ok(quote! {
+        impl ::tss_serde::TssSerialize for #name {
+            fn to_tss_bytes(&self) -> Vec<u8> {
+                let mut buffer = Vec::new();
+                match self {
+                    #(#arms)*
+                }
+                buffer
+            }
+        }
+    })
+}
+
+fn generate_enum_deserialize_impl(
+    input: &DeriveInput,
+    data: &DataEnum,
+) -> syn::Result<TokenStream2> {
+    let name = &input.ident;
+    let selector_type: Type = selector(&input.attrs, input)?;
+    let arms = variants(data)?
+        .into_iter()
+        .map(|(selector, pattern, bindings)| {
+            quote! {
+                if selector == #selector {
+                    #(let #bindings = ::tss_serde::TssDeserialize::from_tss_reader(reader)?;)*
+                    return Ok(#pattern);
+                }
+            }
+        });
+    Ok(quote! {
+        impl ::tss_serde::TssDeserialize for #name {
+            fn from_tss_reader(reader: &mut ::tss_serde::TssReader) -> Result<Self, ::tss_serde::TssError> {
+                let selector: #selector_type = ::tss_serde::TssDeserialize::from_tss_reader(reader)?;
+                #(#arms)*
+                Err(::tss_serde::TssError::Custom(format!(
+                    "{} has no variant for selector {:#x}",
+                    stringify!(#name),
+                    selector
+                )))
+            }
+        }
+    })
+}
+
 fn generate_serialize_impl(input: &DeriveInput) -> syn::Result<TokenStream2> {
+    if let Data::Enum(data) = &input.data {
+        return generate_enum_serialize_impl(input, data);
+    }
     let name = &input.ident;
     let fields = extract_fields(input)?;
 
@@ -46,6 +147,9 @@ fn generate_serialize_impl(input: &DeriveInput) -> syn::Result<TokenStream2> {
 }
 
 fn generate_deserialize_impl(input: &DeriveInput) -> syn::Result<TokenStream2> {
+    if let Data::Enum(data) = &input.data {
+        return generate_enum_deserialize_impl(input, data);
+    }
     let name = &input.ident;
     let fields = extract_fields(input)?;
 
@@ -101,7 +205,10 @@ fn extract_fields(input: &DeriveInput) -> syn::Result<Vec<(Ident, Type)>> {
                 "Only named fields are supported",
             )),
         },
-        _ => Err(syn::Error::new_spanned(input, "Only structs are supported")),
+        _ => Err(syn::Error::new_spanned(
+            input,
+            "Only structs and enums are supported",
+        )),
     }
 }
 
