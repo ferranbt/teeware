@@ -6,6 +6,7 @@ pub mod commands {
     pub const CREATE_PRIMARY: u32 = 0x00000131;
     pub const DICTIONARY_ATTACK_LOCK_RESET: u32 = 0x00000139;
     pub const PCR_RESET: u32 = 0x0000013D;
+    pub const READ_PUBLIC: u32 = 0x00000173;
     pub const STARTUP: u32 = 0x00000144;
     pub const NV_READ: u32 = 0x0000014E;
     pub const QUOTE: u32 = 0x00000158;
@@ -218,6 +219,15 @@ pub struct NvPublic {
 pub struct NvReadPublicResponse {
     pub public: Tpm2bOf<NvPublic>,
     pub name: Tpm2b,
+}
+
+/// What `TPM2_ReadPublic` answers.
+#[derive(Debug, TssDeserialize)]
+pub struct ReadPublicResponse {
+    /// The public area (`TPMT_PUBLIC`).
+    pub public: Tpm2b,
+    pub name: Tpm2b,
+    pub qualified_name: Tpm2b,
 }
 
 /// The parameters of `TPM2_NV_Read`.

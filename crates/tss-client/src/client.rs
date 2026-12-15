@@ -185,6 +185,14 @@ where
         })
     }
 
+    /// The public area (`TPMT_PUBLIC`) of the key at `handle`: one that is loaded, or one the
+    /// TPM keeps.
+    pub fn read_public(&mut self, handle: u32) -> Result<Vec<u8>> {
+        let response: primitives::ReadPublicResponse =
+            self.run_command(primitives::commands::READ_PUBLIC, handle)?;
+        Ok(response.public.0)
+    }
+
     /// A quote of `pcrs` in the bank of `algorithm`, signed by the loaded key `key` with its own
     /// scheme. `qualifying_data` comes back in the quote as its extra data: a nonce, or the
     /// hash of what the quote is for.
@@ -296,7 +304,7 @@ where
     }
 }
 
-/// A primary key that [`TssClient::create_primary`] loaded.
+/// A key in the TPM: one that [`TssClient::create_primary`] loaded, or one the TPM keeps.
 #[derive(Debug, Clone)]
 pub struct PrimaryKey {
     pub handle: u32,
@@ -383,14 +391,16 @@ mod tests {
     #[test]
     fn an_nv_index_is_read() -> eyre::Result<()> {
         let mut client = new_test_tss_client!()?;
-        // Where Compute Engine keeps the template of the VM's RSA attestation key.
-        let index = 0x01c1_0001;
+        // An index every VM of the platform has: on Azure the certificate of its attestation
+        // key, on Compute Engine the template of the RSA one.
+        let index = match teeware_test_support::test_platform().starts_with("azure") {
+            true => 0x01c1_01d0,
+            false => 0x01c1_0001,
+        };
         let public = client.nv_read_public(index)?;
         assert_eq!(public.index, index);
         let data = client.nv_read(handles::OWNER, index)?;
         assert_eq!(data.len(), public.data_size as usize);
-        // The template is of an RSA key.
-        assert_eq!(data[..2], algorithms::RSA.to_be_bytes());
         Ok(())
     }
 

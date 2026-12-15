@@ -1,0 +1,18 @@
+[package]
+name = "teeware-tss-client-azure"
+description = "Azure's vTPM for tss-client: its attestation key and certificate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+exclude = ["testdata"]
+
+[dependencies]
+teeware-tss-client.workspace = true
+
+[dev-dependencies]
+eyre.workspace = true
+teeware-test-support.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread"] }

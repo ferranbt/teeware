@@ -37,16 +37,45 @@ pub fn test_tee() -> Option<String> {
     std::env::var("TEEWARE_TEE").ok()
 }
 
-/// The folder of the fixtures of the test this is called in: `testdata/<the test's name>` of
-/// the crate the test is in.
+/// The kind of machine the tests are of, such as `gcp-sev-snp`: `TEEWARE_PLATFORM`, and
+/// `gcp-tdx` without it. Each has its own recordings, so [`test_tee`] is to be one of it.
+pub fn test_platform() -> String {
+    test_platform_or("gcp-tdx")
+}
+
+/// [`test_platform`], for the tests of a crate that is of other platforms: without
+/// `TEEWARE_PLATFORM` they are of `default`.
+pub fn test_platform_or(default: &str) -> String {
+    std::env::var("TEEWARE_PLATFORM").unwrap_or_else(|_| default.to_string())
+}
+
+/// The folder of the fixtures of the test `name` of the crate at `crate_dir`:
+/// `testdata/<the platform>/<name>`, the platform being `default` without `TEEWARE_PLATFORM`.
+///
+/// A test that replays and was not recorded on that platform replays what it has, of
+/// `default`: with any platform named, every test of every crate has something to run on.
+pub fn testdata_dir(crate_dir: &str, default: &str, name: &str) -> String {
+    let of = |platform: &str| format!("{crate_dir}/testdata/{platform}/{name}");
+    let dir = of(&test_platform_or(default));
+    match test_tee().is_some() || Path::new(&dir).exists() {
+        true => dir,
+        false => of(default),
+    }
+}
+
+/// The folder of the fixtures of the test this is called in, as [`testdata_dir`] says, of
+/// the crate the test is in. The platform given is the default one: `gcp-tdx` if none is.
 #[macro_export]
 macro_rules! testdata_dir {
-    () => {{
+    () => {
+        $crate::testdata_dir!("gcp-tdx")
+    };
+    ($default:literal) => {{
         fn here() {}
         // The compiler's name of `here`: the path of the test function, then `::here`.
         let path = std::any::type_name_of_val(&here).trim_end_matches("::here");
         let name = path.trim_end_matches("::{{closure}}").rsplit("::").next();
-        format!("{}/testdata/{}", env!("CARGO_MANIFEST_DIR"), name.unwrap())
+        $crate::testdata_dir(env!("CARGO_MANIFEST_DIR"), $default, name.unwrap())
     }};
 }
 

@@ -8,6 +8,11 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        platform: [gcp-tdx, gcp-sev-snp, azure-tdx, azure-sev-snp]
+    env:
+      TEEWARE_PLATFORM: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2

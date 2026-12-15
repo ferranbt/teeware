@@ -11,6 +11,7 @@ members = [
     "crates/dcap",
     "crates/tss-client",
     "crates/tss-client-gcp",
+    "crates/tss-client-azure",
     "crates/tss-serde",
     "crates/tss-serde-derive",
     "crates/pcs-client",
