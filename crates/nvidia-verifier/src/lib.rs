@@ -18,7 +18,7 @@
 //! use teeware_nvidia_verifier::{certificates, verify, Collateral};
 //!
 //! // One answer of NVIDIA's responder for each of these.
-//! let asked = certificates(&evidence, &driver, &vbios)?;
+//! let asked = certificates(&evidence, &driver, &vbios);
 //! # let statuses: Vec<teeware_nvidia_verifier::CertificateStatus> = todo!();
 //! let collateral = Collateral { driver: &driver, vbios: &vbios, statuses: &statuses };
 //! let report = verify(&evidence, &nonce, &collateral, std::time::SystemTime::now())?;
@@ -30,25 +30,20 @@
 mod types;
 
 use ring::{
-    digest::{self, digest, SHA384},
+    digest::{digest, SHA384},
     signature::{UnparsedPublicKey, ECDSA_P384_SHA384_FIXED},
 };
 use roxmltree::{Document, Node};
-use serde::{Deserialize, Serialize};
-use serde_with::{base64::Base64, hex::Hex, serde_as};
 use std::{
     collections::BTreeMap,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use types::SoftwareIdentity;
-pub use types::{Manifest, Report};
-use ua_cryptography_xml_c14n::{canonicalize, Algorithm};
-use x509_ocsp::{BasicOcspResponse, CertStatus, OcspResponse, OcspResponseStatus};
-use x509_parser::{
-    der_parser::{asn1_rs::BitString, parse_der},
-    pem::Pem,
-    prelude::*,
+pub use types::{
+    Certificate, CertificateStatus, Collateral, Evidence, Manifest, Report, Status, Written,
 };
+use ua_cryptography_xml_c14n::{canonicalize, Algorithm};
+use x509_parser::{der_parser::parse_der, prelude::*};
 
 /// NVIDIA's root of the certificates of its devices, as its own verifier ships it.
 const DEVICE_ROOT: &[u8] = include_bytes!("fixtures/nvidia_device_identity_ca.der");
@@ -107,123 +102,37 @@ pub enum Error {
     Measurements(Vec<u32>),
 }
 
-/// What a GPU gives to prove what it is, in the fields of NVIDIA's own tools: as JSON it is
-/// what they write and read.
-#[serde_as]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Evidence {
-    /// The GPU's architecture, such as `HOPPER`.
-    pub arch: String,
-    /// The nonce the report was asked with.
-    #[serde_as(as = "Hex")]
-    pub nonce: [u8; NONCE_SIZE],
-    /// The report the GPU signed.
-    #[serde_as(as = "Base64")]
-    #[serde(rename = "evidence")]
-    pub report: Vec<u8>,
-    /// The certificates of the key that signed it, as PEM, the GPU's first.
-    #[serde_as(as = "Base64")]
-    #[serde(rename = "certificate")]
-    pub certificates: Vec<u8>,
-}
-
-/// What NVIDIA's services give to check the evidence of a GPU with.
-#[derive(Debug, Clone, Copy)]
-pub struct Collateral<'a> {
-    /// The reference manifest of the driver, [`Report::driver_manifest`].
-    pub driver: &'a Manifest,
-    /// That of the VBIOS: [`Report::vbios_manifest`].
-    pub vbios: &'a Manifest,
-    /// The answers of NVIDIA's responder on whether a certificate is revoked, in any order:
-    /// one for each of [`certificates`].
-    pub statuses: &'a [CertificateStatus],
-}
-
-/// What a responder says of a certificate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Status {
-    Good,
-    Revoked,
-    Unknown,
-}
-
-/// An answer of NVIDIA's responder on whether a certificate is revoked (OCSP).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CertificateStatus {
-    /// What it says.
-    pub status: Status,
-    /// The answer as the responder signed it, DER. [`verify`] reads it again from this, and
-    /// relies on nothing else here.
-    pub document: Vec<u8>,
-}
-
-impl CertificateStatus {
-    /// Reads an answer. Its signature is not checked here, nor which certificate it is of:
-    /// [`verify`] does.
-    pub fn parse(document: &[u8]) -> Result<Self, Error> {
-        let answer = answer(document).ok_or(Error::NotAStatus)?;
-        let mut statuses = answer.tbs_response_data.responses.iter();
-        let status = match statuses.next().map(|single| &single.cert_status) {
-            Some(CertStatus::Good(_)) => Status::Good,
-            Some(CertStatus::Revoked(_)) => Status::Revoked,
-            _ => Status::Unknown,
-        };
-        Ok(Self {
-            status,
-            document: document.to_vec(),
-        })
-    }
-}
-
-/// What a responder answers with, if it did: `document` is all of what it sent.
-fn answer(document: &[u8]) -> Option<BasicOcspResponse> {
-    use der::Decode;
-
-    let response = OcspResponse::from_der(document).ok()?;
-    let answered = response.response_status == OcspResponseStatus::Successful;
-    let bytes = response.response_bytes.filter(|_| answered)?;
-    BasicOcspResponse::from_der(bytes.response.as_bytes()).ok()
-}
-
-/// The certificates that are not to be revoked, each with that of its issuer, DER: those
+/// The certificates that are not to be revoked, each with that of its issuer: those
 /// that lead to the GPU's, and those of who signed each manifest.
 pub fn certificates(
     evidence: &Evidence,
     driver: &Manifest,
     vbios: &Manifest,
-) -> Result<Vec<[Vec<u8>; 2]>, Error> {
+) -> Vec<[Certificate; 2]> {
     // The GPU's own is made by its firmware at each start: no one can say that it is revoked.
-    let gpu = gpu_certificates(evidence)?.split_off(1);
-    let chains = [&gpu, &driver.certificates, &vbios.certificates];
+    let gpu = evidence.certificates.get(1..).unwrap_or_default();
+    let chains = [gpu, &driver.certificates, &vbios.certificates];
     let pairs = chains.iter().flat_map(|chain| chain.windows(2));
-    Ok(pairs
+    pairs
         .map(|pair| [pair[0].clone(), pair[1].clone()])
-        .collect())
+        .collect()
 }
 
 pub(crate) fn not_a_manifest(error: &dyn std::fmt::Display) -> Error {
     Error::NotAManifest(error.to_string())
 }
 
-/// The certificates of the key a GPU signs with, DER, its own first.
-fn gpu_certificates(evidence: &Evidence) -> Result<Vec<Vec<u8>>, Error> {
-    let pems: Result<Vec<Pem>, _> = Pem::iter_from_buffer(&evidence.certificates).collect();
-    let pems = pems.map_err(|error| Error::Certificates(error.to_string()))?;
-    Ok(pems.into_iter().map(|pem| pem.contents).collect())
-}
-
 /// Checks the evidence of a GPU that was asked with `nonce`, at the time `now`, and gives
 /// its report: see the top of this crate for what is checked, and what is not.
-pub fn verify(
-    evidence: &Evidence,
+pub fn verify<'a>(
+    evidence: &'a Evidence,
     nonce: &[u8; NONCE_SIZE],
     collateral: &Collateral,
     now: SystemTime,
-) -> Result<Report, Error> {
+) -> Result<&'a Report, Error> {
     let statuses = collateral.statuses;
-    let certificates = gpu_certificates(evidence)?;
-    let key = verify_chain(&certificates, DEVICE_ROOT, 1, statuses, now)?;
-    let report = Report::parse(&evidence.report)?;
+    let (report, certificates) = (&evidence.report, &evidence.certificates);
+    let key = verify_chain(certificates, DEVICE_ROOT, 1, statuses, now)?;
     UnparsedPublicKey::new(&ECDSA_P384_SHA384_FIXED, key)
         .verify(&report.signed, &report.signature)
         .map_err(|_| Error::ReportSignature)?;
@@ -256,11 +165,11 @@ pub fn verify(
     Ok(report)
 }
 
-/// The key of the first of `certificates`, DER, each of which the next is to have issued,
+/// The key of the first of `certificates`, each of which the next is to have issued,
 /// up to `root`, and none of which is revoked, as one of `statuses` is to say of each from
 /// the one at `revocable` on.
 fn verify_chain(
-    certificates: &[Vec<u8>],
+    certificates: &[Certificate],
     root: &[u8],
     revocable: usize,
     statuses: &[CertificateStatus],
@@ -269,15 +178,10 @@ fn verify_chain(
     let since = now.duration_since(UNIX_EPOCH).unwrap_or_default();
     let now = ASN1Time::from_timestamp(since.as_secs() as i64)
         .map_err(|error| Error::Certificates(error.to_string()))?;
-    if certificates.last().map(|last| &last[..]) != Some(root) {
+    if certificates.last().map(Certificate::as_der) != Some(root) {
         return Err(Error::UntrustedRoot);
     }
-    let mut chain = Vec::new();
-    for certificate in certificates {
-        let (_, certificate) = X509Certificate::from_der(certificate)
-            .map_err(|error| Error::Certificates(error.to_string()))?;
-        chain.push(certificate);
-    }
+    let chain: Vec<_> = certificates.iter().map(Certificate::view).collect();
     for (i, certificate) in chain.iter().enumerate() {
         if !certificate.validity().is_valid_at(now) {
             return Err(Error::CertificateNotValid(i));
@@ -291,7 +195,7 @@ fn verify_chain(
             .verify_signature(Some(issuer.public_key()))
             .map_err(|_| Error::CertificateSignature(i))?;
         // The root is what is trusted: there is no one to say that it is revoked.
-        let good = |status: &CertificateStatus| is_good(status, certificate, issuer, since, now);
+        let good = |status: &CertificateStatus| status.vouches_for(certificate, issuer, since, now);
         if (revocable..chain.len() - 1).contains(&i) && !statuses.iter().any(good) {
             return Err(Error::Revoked(certificate.subject().to_string()));
         }
@@ -299,75 +203,11 @@ fn verify_chain(
     Ok(chain[0].public_key().subject_public_key.data.to_vec())
 }
 
-/// Whether `status`, an answer of a responder (OCSP), says at the time `now` that
-/// `certificate` is not revoked, signed by its `issuer` or by whom the issuer has do so.
-fn is_good(
-    status: &CertificateStatus,
-    certificate: &X509Certificate,
-    issuer: &X509Certificate,
-    since: Duration,
-    now: ASN1Time,
-) -> bool {
-    use der::Encode;
-
-    let Some(basic) = answer(&status.document) else {
-        return false;
-    };
-
-    // The answer for this certificate: of its serial number, and of its issuer by the hash
-    // of its name and of its key.
-    let key = &issuer.public_key().subject_public_key.data;
-    let good = basic.tbs_response_data.responses.iter().any(|single| {
-        let hash = match single.cert_id.hash_algorithm.oid.to_string().as_str() {
-            "1.3.14.3.2.26" => &digest::SHA1_FOR_LEGACY_USE_ONLY,
-            "2.16.840.1.101.3.4.2.1" => &digest::SHA256,
-            _ => return false,
-        };
-        let until = single.next_update.map(|until| until.0.to_unix_duration());
-        single.cert_id.serial_number.as_bytes() == certificate.raw_serial()
-            && single.cert_id.issuer_name_hash.as_bytes()
-                == digest::digest(hash, issuer.subject().as_raw()).as_ref()
-            && single.cert_id.issuer_key_hash.as_bytes() == digest::digest(hash, key).as_ref()
-            && matches!(single.cert_status, CertStatus::Good(_))
-            && single.this_update.0.to_unix_duration() <= since
-            && until.is_none_or(|until| since <= until)
-    });
-
-    // Who signed it: the issuer, or one that the issuer made a responder, whose certificate
-    // comes with the answer.
-    let signed = (|| {
-        let data = basic.tbs_response_data.to_der().ok()?;
-        let algorithm = basic.signature_algorithm.to_der().ok()?;
-        let (_, algorithm) = AlgorithmIdentifier::from_der(&algorithm).ok()?;
-        let signature = BitString::new(0, basic.signature.raw_bytes());
-        let by = |key: &SubjectPublicKeyInfo| {
-            x509_parser::verify::verify_signature(key, &algorithm, &signature, &data).is_ok()
-        };
-        let responders = basic.certs.iter().flatten().flat_map(Encode::to_der);
-        let responders: Vec<Vec<u8>> = responders.collect();
-        let responder = |responder: &Vec<u8>| {
-            let Ok((_, responder)) = X509Certificate::from_der(responder) else {
-                return false;
-            };
-            let usage = responder.extended_key_usage().ok().flatten();
-            responder.issuer().as_raw() == issuer.subject().as_raw()
-                && responder
-                    .verify_signature(Some(issuer.public_key()))
-                    .is_ok()
-                && responder.validity().is_valid_at(now)
-                && usage.is_some_and(|usage| usage.value.ocsp_signing)
-                && by(responder.public_key())
-        };
-        Some(by(issuer.public_key()) || responders.iter().any(responder))
-    })();
-    good && signed == Some(true)
-}
-
 /// The firmware the key of a GPU's `certificate` is of: the hash that ends what it says of
 /// the device, which is its version, the key before this one, and the firmware.
-fn firmware(certificate: &[u8]) -> Result<Vec<u8>, Error> {
+fn firmware(certificate: &Certificate) -> Result<Vec<u8>, Error> {
     let not = || Error::Certificates("the GPU's does not say what firmware it is of".into());
-    let (_, certificate) = X509Certificate::from_der(certificate).map_err(|_| not())?;
+    let certificate = certificate.view();
     let mut extensions = certificate.extensions().iter();
     let device = extensions.find(|extension| extension.oid.to_id_string() == FIRMWARE_OID);
     let (_, device) = parse_der(device.ok_or_else(not)?.value).map_err(|_| not())?;
@@ -426,8 +266,11 @@ fn signed(
         return Err(not("it is of another manifest"));
     }
     let certificates = signature.key.data.certificates;
-    let certificates: Vec<_> = certificates.into_iter().map(|der| der.0).collect();
-    let key = verify_chain(&certificates, MANIFEST_ROOT, 0, statuses, now);
+    let certificates: Result<Vec<_>, _> = certificates
+        .iter()
+        .map(|der| Certificate::parse(&der.0))
+        .collect();
+    let key = verify_chain(&certificates?, MANIFEST_ROOT, 0, statuses, now);
     let key = key.map_err(|error| match error {
         Error::Revoked(_) => error,
         other => not(&other.to_string()),
@@ -445,48 +288,4 @@ fn signed(
         });
     }
     Ok(manifest.measurements)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn evidence_is_written_as_nvidias_tools_do() {
-        let evidence = Evidence {
-            arch: "HOPPER".into(),
-            nonce: [0xab; NONCE_SIZE],
-            report: b"a report".to_vec(),
-            certificates: b"certificates".to_vec(),
-        };
-        let json = serde_json::to_value(&evidence).unwrap();
-        for field in ["arch", "nonce", "evidence", "certificate"] {
-            assert!(json[field].is_string(), "{field}");
-        }
-        assert_eq!(serde_json::from_value::<Evidence>(json).unwrap(), evidence);
-        assert!(serde_json::from_str::<Evidence>(r#"{"arch": "HOPPER"}"#).is_err());
-    }
-
-    #[test]
-    fn what_is_not_evidence_is_refused() {
-        let manifest = Manifest::default();
-        let manifests = Collateral {
-            driver: &manifest,
-            vbios: &manifest,
-            statuses: &[],
-        };
-        let evidence = Evidence {
-            arch: "HOPPER".into(),
-            nonce: [0; NONCE_SIZE],
-            report: vec![0; 200],
-            certificates: Vec::new(),
-        };
-        let refused = verify(&evidence, &evidence.nonce, &manifests, SystemTime::now());
-        assert_eq!(refused, Err(Error::UntrustedRoot));
-        assert!(matches!(
-            Report::parse(&evidence.report),
-            Err(Error::NotAReport)
-        ));
-        assert!(Manifest::parse(b"<a/>").is_err());
-    }
 }

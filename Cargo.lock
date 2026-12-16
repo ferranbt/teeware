@@ -2107,7 +2107,6 @@ dependencies = [
  "ring",
  "roxmltree",
  "serde",
- "serde_json",
  "serde_with",
  "thiserror 2.0.12",
  "ua-cryptography-xml-c14n",
@@ -2121,6 +2120,7 @@ version = "0.2.0"
 dependencies = [
  "eyre",
  "libloading",
+ "serde_json",
  "teeware-nvidia-client",
  "teeware-nvidia-verifier",
  "teeware-test-support",

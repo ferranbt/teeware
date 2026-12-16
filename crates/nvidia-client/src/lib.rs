@@ -6,8 +6,7 @@ use der::{Decode, Encode};
 use reqwest_middleware::{ClientBuilder, ClientWithMiddleware};
 use serde::Deserialize;
 use serde_with::{base64::Base64, hex::Hex, serde_as};
-use teeware_nvidia_verifier::{CertificateStatus, Manifest};
-use x509_cert::Certificate;
+use teeware_nvidia_verifier::{Certificate, CertificateStatus, Manifest};
 use x509_ocsp::{builder::OcspRequestBuilder, Request};
 
 const RIM_URL: &str = "https://rim.attestation.nvidia.com/v1/rim";
@@ -58,18 +57,18 @@ impl NvidiaClient {
         Ok(Manifest::parse(&answer.rim)?)
     }
 
-    /// Asks NVIDIA's responder whether `certificate` is revoked. Both are DER, and `issuer`
-    /// is the certificate of who issued it.
+    /// Asks NVIDIA's responder whether `certificate` is revoked. `issuer` is the certificate
+    /// of who issued it.
     // shortcut: no nonce in the request, so an answer can be an older one of the responder's;
     // send one when what relies on the status needs it fresher than its `thisUpdate`.
     pub async fn get_certificate_status(
         &self,
-        certificate: &[u8],
-        issuer: &[u8],
+        certificate: &Certificate,
+        issuer: &Certificate,
     ) -> eyre::Result<CertificateStatus> {
         let (certificate, issuer) = (
-            Certificate::from_der(certificate)?,
-            Certificate::from_der(issuer)?,
+            x509_cert::Certificate::from_der(certificate.as_der())?,
+            x509_cert::Certificate::from_der(issuer.as_der())?,
         );
         let asked = Request::from_cert::<sha1::Sha1>(&issuer, &certificate)
             .map_err(|error| eyre::eyre!("{error}"))?;

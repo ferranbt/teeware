@@ -2,11 +2,235 @@
 
 use base64::prelude::*;
 use binrw::{binread, helpers::until_eof, io::TakeSeekExt, BinRead};
-use serde::Deserialize;
-use serde_with::{serde_as, DisplayFromStr};
-use std::{collections::BTreeMap, io::Cursor};
+use der::{Decode, Encode};
+use ring::{
+    digest,
+    signature::{UnparsedPublicKey, ECDSA_P384_SHA384_ASN1},
+};
+use serde::{Deserialize, Serialize};
+use serde_with::{base64::Base64, hex::Hex, serde_as, DisplayFromStr};
+use std::{collections::BTreeMap, io::Cursor, time::Duration};
+use x509_ocsp::{BasicOcspResponse, CertStatus, OcspResponse, OcspResponseStatus, SingleResponse};
+use x509_parser::{
+    pem::Pem,
+    prelude::{ASN1Time, FromDer, SubjectPublicKeyInfo, X509Certificate},
+};
 
 use crate::{not_a_manifest, Error, NONCE_SIZE};
+
+/// What a GPU gives to prove what it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Written", into = "Written")]
+pub struct Evidence {
+    /// The GPU's architecture, such as `HOPPER`.
+    pub arch: String,
+    /// The nonce the report was asked with.
+    pub nonce: [u8; NONCE_SIZE],
+    /// The report the GPU signed.
+    pub report: Report,
+    /// The certificates of the key that signed it, the GPU's first.
+    pub certificates: Vec<Certificate>,
+}
+
+/// Evidence as the driver gives it, in the fields of NVIDIA's own tools: as JSON it is what
+/// they write and read.
+#[serde_as]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Written {
+    pub arch: String,
+    #[serde_as(as = "Hex")]
+    pub nonce: [u8; NONCE_SIZE],
+    /// The report.
+    #[serde_as(as = "Base64")]
+    pub evidence: Vec<u8>,
+    /// The certificates, as PEM.
+    #[serde_as(as = "Base64")]
+    pub certificate: Vec<u8>,
+}
+
+impl TryFrom<Written> for Evidence {
+    type Error = Error;
+
+    fn try_from(written: Written) -> Result<Self, Error> {
+        let pems: Result<Vec<Pem>, _> = Pem::iter_from_buffer(&written.certificate).collect();
+        let pems = pems.map_err(|error| Error::Certificates(error.to_string()))?;
+        let certificates: Result<_, _> = pems
+            .iter()
+            .map(|pem| Certificate::parse(&pem.contents))
+            .collect();
+        Ok(Self {
+            arch: written.arch,
+            nonce: written.nonce,
+            report: Report::parse(&written.evidence)?,
+            certificates: certificates?,
+        })
+    }
+}
+
+impl From<Evidence> for Written {
+    fn from(evidence: Evidence) -> Self {
+        let pem = |certificate: &Certificate| {
+            der::pem::encode_string(
+                "CERTIFICATE",
+                der::pem::LineEnding::LF,
+                certificate.as_der(),
+            )
+            .expect("a label of PEM")
+        };
+        Self {
+            arch: evidence.arch,
+            nonce: evidence.nonce,
+            evidence: evidence.report.to_bytes(),
+            certificate: evidence
+                .certificates
+                .iter()
+                .map(pem)
+                .collect::<String>()
+                .into_bytes(),
+        }
+    }
+}
+
+/// What NVIDIA's services give to check the evidence of a GPU with.
+#[derive(Debug, Clone, Copy)]
+pub struct Collateral<'a> {
+    /// The reference manifest of the driver, [`Report::driver_manifest`].
+    pub driver: &'a Manifest,
+    /// That of the VBIOS: [`Report::vbios_manifest`].
+    pub vbios: &'a Manifest,
+    /// The answers of NVIDIA's responder on whether a certificate is revoked, in any order:
+    /// one for each of [`crate::certificates`].
+    pub statuses: &'a [CertificateStatus],
+}
+
+/// What a responder says of a certificate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Good,
+    Revoked,
+    Unknown,
+}
+
+/// An answer of NVIDIA's responder on whether a certificate is revoked (OCSP).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertificateStatus {
+    /// What it says.
+    pub status: Status,
+    /// What it says of each certificate it is of.
+    responses: Vec<SingleResponse>,
+    /// What the responder signed, and its signature.
+    signed: Vec<u8>,
+    signature: Vec<u8>,
+    /// The certificates it sent of who signed.
+    responders: Vec<Certificate>,
+}
+
+impl CertificateStatus {
+    /// Reads an answer. Its signature is not checked here, nor which certificate it is of:
+    /// [`crate::verify`] does.
+    pub fn parse(document: &[u8]) -> Result<Self, Error> {
+        let response = OcspResponse::from_der(document).map_err(|_| Error::NotAStatus)?;
+        let answered = response.response_status == OcspResponseStatus::Successful;
+        let bytes = response.response_bytes.filter(|_| answered);
+        let bytes = bytes.ok_or(Error::NotAStatus)?;
+        let answer = BasicOcspResponse::from_der(bytes.response.as_bytes())
+            .map_err(|_| Error::NotAStatus)?;
+        // NVIDIA signs all it signs with ECDSA P-384 and SHA-384.
+        if answer.signature_algorithm.oid.to_string() != ECDSA_WITH_SHA384 {
+            return Err(Error::NotAStatus);
+        }
+        // The decoder keeps neither as it was written: both are written again, once.
+        let mut responders = Vec::new();
+        for responder in answer.certs.iter().flatten() {
+            let responder = responder.to_der().map_err(|_| Error::NotAStatus)?;
+            responders.push(Certificate::parse(&responder)?);
+        }
+        let data = answer.tbs_response_data;
+        let signed = data.to_der().map_err(|_| Error::NotAStatus)?;
+        let status = match data.responses.first().map(|single| &single.cert_status) {
+            Some(CertStatus::Good(_)) => Status::Good,
+            Some(CertStatus::Revoked(_)) => Status::Revoked,
+            _ => Status::Unknown,
+        };
+        Ok(Self {
+            status,
+            responses: data.responses,
+            signed,
+            signature: answer.signature.raw_bytes().to_vec(),
+            responders,
+        })
+    }
+
+    /// Whether it says, at the time `now`, that `certificate` is not revoked, signed by its
+    /// `issuer` or by whom the issuer has do so.
+    pub(crate) fn vouches_for(
+        &self,
+        certificate: &X509Certificate,
+        issuer: &X509Certificate,
+        since: Duration,
+        now: ASN1Time,
+    ) -> bool {
+        // The answer for this certificate: of its serial number, and of its issuer by the hash
+        // of its name and of its key.
+        let key = &issuer.public_key().subject_public_key.data;
+        let good = self.responses.iter().any(|single| {
+            let hash = match single.cert_id.hash_algorithm.oid.to_string().as_str() {
+                "1.3.14.3.2.26" => &digest::SHA1_FOR_LEGACY_USE_ONLY,
+                "2.16.840.1.101.3.4.2.1" => &digest::SHA256,
+                _ => return false,
+            };
+            let until = single.next_update.map(|until| until.0.to_unix_duration());
+            single.cert_id.serial_number.as_bytes() == certificate.raw_serial()
+                && single.cert_id.issuer_name_hash.as_bytes()
+                    == digest::digest(hash, issuer.subject().as_raw()).as_ref()
+                && single.cert_id.issuer_key_hash.as_bytes() == digest::digest(hash, key).as_ref()
+                && matches!(single.cert_status, CertStatus::Good(_))
+                && single.this_update.0.to_unix_duration() <= since
+                && until.is_none_or(|until| since <= until)
+        });
+
+        // Who signed it: the issuer, or one that the issuer made a responder, whose
+        // certificate comes with the answer.
+        let by = |key: &SubjectPublicKeyInfo| {
+            UnparsedPublicKey::new(&ECDSA_P384_SHA384_ASN1, &key.subject_public_key.data)
+                .verify(&self.signed, &self.signature)
+                .is_ok()
+        };
+        let responder = |responder: &Certificate| {
+            let responder = responder.view();
+            let usage = responder.extended_key_usage().ok().flatten();
+            responder.issuer().as_raw() == issuer.subject().as_raw()
+                && responder
+                    .verify_signature(Some(issuer.public_key()))
+                    .is_ok()
+                && responder.validity().is_valid_at(now)
+                && usage.is_some_and(|usage| usage.value.ocsp_signing)
+                && by(responder.public_key())
+        };
+        good && (by(issuer.public_key()) || self.responders.iter().any(responder))
+    }
+}
+
+/// An X.509 certificate, checked to be one when it is made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Certificate(Vec<u8>);
+
+impl Certificate {
+    pub fn parse(der: &[u8]) -> Result<Self, Error> {
+        X509Certificate::from_der(der).map_err(|error| Error::Certificates(error.to_string()))?;
+        Ok(Self(der.to_vec()))
+    }
+
+    pub fn as_der(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Its fields. The decoder's borrow what it reads, so they are read at each use.
+    pub(crate) fn view(&self) -> X509Certificate<'_> {
+        let (_, certificate) = X509Certificate::from_der(&self.0).expect("parse read it");
+        certificate
+    }
+}
 
 /// A reference manifest of NVIDIA: what it says a driver or a VBIOS measures as.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -15,8 +239,8 @@ pub struct Manifest {
     pub version: String,
     /// The measurements that are to be checked, by number: the values each may have.
     pub measurements: BTreeMap<u32, Vec<Vec<u8>>>,
-    /// The certificates of who signed it, DER, the signer's first.
-    pub certificates: Vec<Vec<u8>>,
+    /// The certificates of who signed it, the signer's first.
+    pub certificates: Vec<Certificate>,
     /// The manifest as NVIDIA signed it, XML. [`verify`] reads it again from this, and
     /// relies on nothing else here.
     pub document: Vec<u8>,
@@ -38,10 +262,14 @@ impl Manifest {
             }
         }
         let certificates = identity.signature.key.data.certificates;
+        let certificates: Result<Vec<_>, _> = certificates
+            .iter()
+            .map(|der| Certificate::parse(&der.0))
+            .collect();
         Ok(Self {
             version: identity.meta.version,
             measurements,
-            certificates: certificates.into_iter().map(|der| der.0).collect(),
+            certificates: certificates?,
             document: document.to_vec(),
         })
     }
@@ -170,6 +398,9 @@ const FIRMWARE: u16 = 20;
 
 const SIGNATURE_SIZE: usize = 96;
 
+/// How NVIDIA's responder signs: `ecdsa-with-SHA384`.
+const ECDSA_WITH_SHA384: &str = "1.2.840.10045.4.3.3";
+
 /// The report of a GPU: the answer of its firmware to a request for its measurements, which it
 /// signs with the request. As it is written (SPDM 1.1, little-endian): `GET_MEASUREMENTS`,
 /// then `MEASUREMENTS`.
@@ -228,6 +459,11 @@ impl Report {
         let mut read = Self::read(&mut bytes).map_err(|_| Error::NotAReport)?;
         read.signed = report[..bytes.position() as usize - SIGNATURE_SIZE].to_vec();
         Ok(read)
+    }
+
+    /// As it was read.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        [&self.signed[..], &self.signature].concat()
     }
 
     /// The name of the manifest of its driver, for a GPU of the architecture `arch`, as

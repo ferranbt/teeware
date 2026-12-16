@@ -18,6 +18,7 @@ use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
 
 const LIBRARY: &str = "libnvidia-ml.so.1";
 
+use teeware_nvidia_verifier::Written;
 pub use teeware_nvidia_verifier::{Evidence, NONCE_SIZE};
 
 // The sizes and the places of the fields are those of `nvmlConfComputeGpuAttestationReport_t`
@@ -267,22 +268,23 @@ impl<T: Transport> Nvml<T> {
         let b = self.buffer(call, Some(gpu), b)?;
         let report = b[REPORT_DATA..]
             .get(..number(&b, 4) as usize)
-            .ok_or_else(|| Error::Evidence("the report is larger than its buffer".into()))?
-            .to_vec();
+            .ok_or_else(|| Error::Evidence("the report is larger than its buffer".into()))?;
 
         let call = "nvmlDeviceGetConfComputeGpuCertificate";
         let b = self.buffer(call, Some(gpu), vec![0; CERTIFICATE_SIZE])?;
         let certificates = b[CERTIFICATE_DATA..]
             .get(..number(&b, 4) as usize)
-            .ok_or_else(|| Error::Evidence("the certificates are larger than their buffer".into()))?
-            .to_vec();
+            .ok_or_else(|| {
+                Error::Evidence("the certificates are larger than their buffer".into())
+            })?;
 
-        Ok(Evidence {
+        let written = Written {
             arch,
             nonce: *nonce,
-            report,
-            certificates,
-        })
+            evidence: report.to_vec(),
+            certificate: certificates.to_vec(),
+        };
+        Evidence::try_from(written).map_err(|error| Error::Evidence(error.to_string()))
     }
 
     fn buffer(&mut self, function: &str, gpu: Option<u32>, mut b: Vec<u8>) -> Result<Vec<u8>> {
@@ -398,7 +400,7 @@ nvml.nvmlShutdown()
         let evidence = nvml.evidence(0, &nonce)?;
 
         // The report names the manifests it is to be checked with.
-        let report = Report::parse(&evidence.report)?;
+        let report = &evidence.report;
         let client = NvidiaClient::new(new_test_http_client(&testdata_dir!()));
         let driver = client
             .get_rim(&report.driver_manifest(&evidence.arch)?)
@@ -406,7 +408,7 @@ nvml.nvmlShutdown()
         let vbios = client.get_rim(&report.vbios_manifest()).await?;
         // And says who is not to be revoked: NVIDIA's responder is asked of each.
         let mut statuses = Vec::new();
-        for [certificate, issuer] in certificates(&evidence, &driver, &vbios)? {
+        for [certificate, issuer] in certificates(&evidence, &driver, &vbios) {
             statuses.push(client.get_certificate_status(&certificate, &issuer).await?);
         }
         let collateral = Collateral {
@@ -421,8 +423,18 @@ nvml.nvmlShutdown()
         // Another nonce, a report that was changed, and the manifests of another version.
         let refused = verify(&evidence, &[8; NONCE_SIZE], &collateral, now);
         assert_eq!(refused, Err(Error::Nonce));
-        let mut changed = evidence.clone();
-        changed.report[200] ^= 1;
+        let mut changed = evidence.report.to_bytes();
+        changed[200] ^= 1;
+        let changed = Evidence {
+            report: Report::parse(&changed)?,
+            ..evidence.clone()
+        };
+        let rootless = Evidence {
+            certificates: Vec::new(),
+            ..evidence.clone()
+        };
+        let refused = verify(&rootless, &nonce, &collateral, now);
+        assert_eq!(refused, Err(Error::UntrustedRoot));
         let refused = verify(&changed, &nonce, &collateral, now);
         assert_eq!(refused, Err(Error::ReportSignature));
         let swapped = Collateral {
@@ -465,10 +477,15 @@ nvml.nvmlShutdown()
         let nonce = [7; NONCE_SIZE];
         let evidence = nvml.evidence(0, &nonce)?;
         assert_eq!(evidence.nonce, nonce);
-        assert!(!evidence.report.is_empty());
-        assert!(evidence
-            .certificates
-            .starts_with(b"-----BEGIN CERTIFICATE-----"));
+        assert_eq!(evidence.report.nonce, nonce);
+        assert!(!evidence.certificates.is_empty());
+
+        // As JSON it is what NVIDIA's tools write and read.
+        let json = serde_json::to_value(&evidence)?;
+        for field in ["arch", "nonce", "evidence", "certificate"] {
+            assert!(json[field].is_string(), "{field}");
+        }
+        assert_eq!(serde_json::from_value::<Evidence>(json)?, evidence);
         Ok(())
     }
 
@@ -597,10 +614,9 @@ nvml.nvmlShutdown()
     #[test]
     fn what_the_library_fills_is_read() {
         let mut nvml = Nvml::new(Fake);
-        let evidence = nvml.evidence(0, &[0xab; NONCE_SIZE]).unwrap();
-        assert_eq!(evidence.arch, "HOPPER");
-        assert_eq!(evidence.report, b"abc");
-        assert_eq!(evidence.certificates, b"de");
+        // What it fills, `abc` and `de`, is read, and is not the evidence of a GPU.
+        let refused = nvml.evidence(0, &[0xab; NONCE_SIZE]);
+        assert!(matches!(refused, Err(Error::Evidence(_))));
         assert_eq!(nvml.uuid(0).unwrap(), "GPU-1");
     }
 }
