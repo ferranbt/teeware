@@ -391,7 +391,7 @@ nvml.nvmlShutdown()
 
     #[tokio::test]
     async fn the_evidence_of_a_gpu_is_verified() -> eyre::Result<()> {
-        use teeware_nvidia_verifier::{certificates, verify, Collateral, Error, Report};
+        use teeware_nvidia_verifier::{certificates, verify, Collateral, Error, Manifest, Report};
 
         let mut nvml = new_test_nvml!();
         let nonce = [7; NONCE_SIZE];
@@ -406,13 +406,13 @@ nvml.nvmlShutdown()
         let vbios = client.get_rim(&report.vbios_manifest()).await?;
         // And says who is not to be revoked: NVIDIA's responder is asked of each.
         let mut statuses = Vec::new();
-        for [certificate, issuer] in certificates(&evidence, &driver.document, &vbios.document)? {
+        for [certificate, issuer] in certificates(&evidence, &driver, &vbios)? {
             let status = client.get_certificate_status(&certificate, &issuer).await?;
             statuses.push(status.response);
         }
         let collateral = Collateral {
-            driver: &driver.document,
-            vbios: &vbios.document,
+            driver: &driver,
+            vbios: &vbios,
             statuses: &statuses,
         };
         // The time of the answers, which hold for a day.
@@ -436,8 +436,12 @@ nvml.nvmlShutdown()
 
         // A manifest that says something else than NVIDIA signed.
         let changed = String::from_utf8(driver.document.clone())?.replacen("True", "False", 1);
+        let changed = Manifest {
+            document: changed.into_bytes(),
+            ..driver.clone()
+        };
         let changed = Collateral {
-            driver: changed.as_bytes(),
+            driver: &changed,
             ..collateral
         };
         let refused = verify(&evidence, &nonce, &changed, now);

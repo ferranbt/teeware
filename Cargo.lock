@@ -1301,6 +1301,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "quick-xml"
+version = "0.37.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "331e97a1af0bf59823e6eadffe373d7b27f485be8748f71471c662c1f269b7fb"
+dependencies = [
+ "memchr",
+ "serde",
+]
+
+[[package]]
 name = "quinn"
 version = "0.11.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2026,8 +2036,11 @@ dependencies = [
  "reqwest",
  "reqwest-middleware",
  "ring",
+ "serde",
  "serde_json",
+ "serde_with",
  "sha1",
+ "teeware-nvidia-verifier",
  "teeware-test-support",
  "tokio",
  "x509-cert",
@@ -2040,6 +2053,8 @@ version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "der",
+ "hex",
+ "quick-xml",
  "ring",
  "roxmltree",
  "serde",

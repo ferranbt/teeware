@@ -13,7 +13,8 @@
 //!
 //! ```no_run
 //! # fn main() -> Result<(), teeware_nvidia_verifier::Error> {
-//! # let (evidence, nonce, driver, vbios): (teeware_nvidia_verifier::Evidence, [u8; 32], Vec<u8>, Vec<u8>) = todo!();
+//! # use teeware_nvidia_verifier::{Evidence, Manifest};
+//! # let (evidence, nonce, driver, vbios): (Evidence, [u8; 32], Manifest, Manifest) = todo!();
 //! use teeware_nvidia_verifier::{certificates, verify, Collateral};
 //!
 //! // One answer of NVIDIA's responder for each of these.
@@ -33,7 +34,7 @@ use ring::{
 };
 use roxmltree::{Document, Node};
 use serde::{Deserialize, Serialize};
-use serde_with::{base64::Base64, hex::Hex, serde_as};
+use serde_with::{base64::Base64, hex::Hex, serde_as, DisplayFromStr};
 use std::{
     collections::BTreeMap,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -268,13 +269,164 @@ fn vbios_version(field: &[u8]) -> Result<String, Error> {
     Ok(format!("{d:02x}.{c:02x}.{b:02x}.{a:02x}.{e:02x}"))
 }
 
+/// A reference manifest of NVIDIA: what it says a driver or a VBIOS measures as.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Manifest {
+    /// The version of what it is of, such as `620.70.10`.
+    pub version: String,
+    /// The measurements that are to be checked, by number: the values each may have.
+    pub measurements: BTreeMap<u32, Vec<Vec<u8>>>,
+    /// The certificates of who signed it, DER, the signer's first.
+    pub certificates: Vec<Vec<u8>>,
+    /// The manifest as NVIDIA signed it, XML. [`verify`] reads it again from this, and
+    /// relies on nothing else here.
+    pub document: Vec<u8>,
+}
+
+impl Manifest {
+    /// Reads a manifest. Its signature is not checked here: [`verify`] does.
+    pub fn parse(document: &[u8]) -> Result<Self, Error> {
+        let text = std::str::from_utf8(document).map_err(|error| not_a_manifest(&error))?;
+        let identity: SoftwareIdentity =
+            quick_xml::de::from_str(text).map_err(|error| not_a_manifest(&error))?;
+        let mut measurements = BTreeMap::new();
+        for resource in identity.payload.resources {
+            if resource.active == "True" {
+                let value = |n| hex::decode(resource.attributes.get(&format!("@Hash{n}"))?).ok();
+                let values: Option<Vec<_>> = (0..resource.alternatives).map(value).collect();
+                let values = values.ok_or_else(|| not_a_manifest(&"a measurement has no value"))?;
+                measurements.insert(resource.index, values);
+            }
+        }
+        let certificates = identity.signature.key.data.certificates;
+        Ok(Self {
+            version: identity.meta.version,
+            measurements,
+            certificates: certificates.into_iter().map(|der| der.0).collect(),
+            document: document.to_vec(),
+        })
+    }
+}
+
+/// A manifest as it is written (a TCG reference integrity manifest, XML): only what is read
+/// of it.
+#[derive(Deserialize)]
+struct SoftwareIdentity {
+    #[serde(rename = "Meta")]
+    meta: Meta,
+    #[serde(rename = "Payload")]
+    payload: Payload,
+    #[serde(rename = "Signature")]
+    signature: Signature,
+}
+
+#[derive(Deserialize)]
+struct Meta {
+    #[serde(rename = "@colloquialVersion")]
+    version: String,
+}
+
+#[derive(Deserialize)]
+struct Payload {
+    #[serde(rename = "Resource", default)]
+    resources: Vec<Resource>,
+}
+
+/// A measurement: whether it is to be checked, and the values it may have, which are the
+/// attributes `Hash0`, `Hash1` and so on, as many as `alternatives`.
+#[serde_as]
+#[derive(Deserialize)]
+struct Resource {
+    #[serde(rename = "@index")]
+    #[serde_as(as = "DisplayFromStr")]
+    index: u32,
+    #[serde(rename = "@active")]
+    active: String,
+    #[serde(rename = "@alternatives")]
+    #[serde_as(as = "DisplayFromStr")]
+    alternatives: usize,
+    #[serde(flatten)]
+    attributes: BTreeMap<String, String>,
+}
+
+/// The signature of NVIDIA on a manifest (XML Signature).
+#[derive(Deserialize)]
+struct Signature {
+    #[serde(rename = "SignedInfo")]
+    signed: SignedInfo,
+    #[serde(rename = "SignatureValue")]
+    value: Wrapped,
+    #[serde(rename = "KeyInfo")]
+    key: KeyInfo,
+}
+
+#[derive(Deserialize)]
+struct SignedInfo {
+    #[serde(rename = "CanonicalizationMethod")]
+    canonical: Method,
+    #[serde(rename = "SignatureMethod")]
+    signature: Method,
+    #[serde(rename = "Reference")]
+    reference: Reference,
+}
+
+#[derive(Deserialize)]
+struct Method {
+    #[serde(rename = "@Algorithm")]
+    algorithm: String,
+}
+
+#[derive(Deserialize)]
+struct Reference {
+    #[serde(rename = "@URI")]
+    uri: String,
+    #[serde(rename = "Transforms")]
+    transforms: Transforms,
+    #[serde(rename = "DigestMethod")]
+    digest: Method,
+    #[serde(rename = "DigestValue")]
+    value: Wrapped,
+}
+
+#[derive(Deserialize)]
+struct Transforms {
+    #[serde(rename = "Transform")]
+    transforms: Vec<Method>,
+}
+
+#[derive(Deserialize)]
+struct KeyInfo {
+    #[serde(rename = "X509Data")]
+    data: X509Data,
+}
+
+#[derive(Deserialize)]
+struct X509Data {
+    #[serde(rename = "X509Certificate")]
+    certificates: Vec<Wrapped>,
+}
+
+/// Base64 as XML has it: over several lines.
+#[derive(Deserialize)]
+#[serde(try_from = "String")]
+struct Wrapped(Vec<u8>);
+
+impl TryFrom<String> for Wrapped {
+    type Error = base64::DecodeError;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        let text: String = text.split_whitespace().collect();
+        BASE64_STANDARD.decode(text).map(Self)
+    }
+}
+
 /// What NVIDIA's services give to check the evidence of a GPU with.
 #[derive(Debug, Clone, Copy)]
 pub struct Collateral<'a> {
-    /// The reference manifest of the driver, [`Report::driver_manifest`]: signed XML.
-    pub driver: &'a [u8],
+    /// The reference manifest of the driver, [`Report::driver_manifest`].
+    pub driver: &'a Manifest,
     /// That of the VBIOS: [`Report::vbios_manifest`].
-    pub vbios: &'a [u8],
+    pub vbios: &'a Manifest,
     /// The answers of NVIDIA's responder on whether a certificate is revoked (OCSP, DER), in
     /// any order: one for each of [`certificates`].
     pub statuses: &'a [Vec<u8>],
@@ -284,16 +436,12 @@ pub struct Collateral<'a> {
 /// that lead to the GPU's, and those of who signed each manifest.
 pub fn certificates(
     evidence: &Evidence,
-    driver: &[u8],
-    vbios: &[u8],
+    driver: &Manifest,
+    vbios: &Manifest,
 ) -> Result<Vec<[Vec<u8>; 2]>, Error> {
     // The GPU's own is made by its firmware at each start: no one can say that it is revoked.
-    let mut chains = vec![gpu_certificates(evidence)?.split_off(1)];
-    for manifest in [driver, vbios] {
-        let text = std::str::from_utf8(manifest).map_err(|error| not_a_manifest(&error))?;
-        let document = Document::parse(text).map_err(|error| not_a_manifest(&error))?;
-        chains.push(manifest_certificates(&document)?);
-    }
+    let gpu = gpu_certificates(evidence)?.split_off(1);
+    let chains = [&gpu, &driver.certificates, &vbios.certificates];
     let pairs = chains.iter().flat_map(|chain| chain.windows(2));
     Ok(pairs
         .map(|pair| [pair[0].clone(), pair[1].clone()])
@@ -335,8 +483,8 @@ pub fn verify(
     // Only what leads to the manifests is taken from the evidence unsigned.
     report.driver_manifest(&evidence.arch)?;
 
-    let driver = manifest(collateral.driver, &report.driver_version, statuses, now)?;
-    let vbios = manifest(collateral.vbios, &report.vbios_version, statuses, now)?;
+    let driver = signed(collateral.driver, &report.driver_version, statuses, now)?;
+    let vbios = signed(collateral.vbios, &report.vbios_version, statuses, now)?;
     if let Some(index) = driver.keys().find(|index| vbios.contains_key(index)) {
         return Err(Error::ManifestConflict(*index));
     }
@@ -484,139 +632,72 @@ fn firmware(certificate: &[u8]) -> Result<Vec<u8>, Error> {
         .to_vec())
 }
 
-/// The part `name` of the XML Signature `node` is of.
-fn part<'a, 'input>(node: Node<'a, 'input>, name: &str) -> Result<Node<'a, 'input>, Error> {
-    let mut children = node.children();
-    let part = children.find(|child| child.has_tag_name((SIGNATURE, name)));
-    part.ok_or_else(|| Error::ManifestSignature(format!("it has no {name}")))
+/// The part `name` of an XML Signature, in `of`.
+fn part<'a, 'input>(of: Node<'a, 'input>, name: &str) -> Option<Node<'a, 'input>> {
+    let mut parts = of.children();
+    parts.find(|part| part.has_tag_name((SIGNATURE, name)))
 }
 
-/// What is in base64 in the part `node` of an XML Signature.
-fn decode(node: Node) -> Result<Vec<u8>, Error> {
-    let text: String = node.text().unwrap_or_default().split_whitespace().collect();
-    let decoded = BASE64_STANDARD.decode(text);
-    decoded.map_err(|error| Error::ManifestSignature(error.to_string()))
-}
-
-/// The certificates of who signed the manifest `document`, DER, the signer's first.
-fn manifest_certificates(document: &Document) -> Result<Vec<Vec<u8>>, Error> {
-    let signature = part(document.root_element(), "Signature")?;
-    let data = part(part(signature, "KeyInfo")?, "X509Data")?;
-    data.children()
-        .filter(Node::is_element)
-        .map(decode)
-        .collect()
-}
-
-/// Checks that NVIDIA signed the manifest `document`, whole, as an XML Signature in it says:
-/// with the key of the first of the certificates it holds, which are to lead to NVIDIA's root.
-fn verify_manifest_signature(
-    document: &Document,
-    statuses: &[Vec<u8>],
-    now: SystemTime,
-) -> Result<(), Error> {
-    let not = |why: &str| Error::ManifestSignature(why.to_string());
-    let algorithm = |node: Node, name: &str, is: &str| -> Result<(), Error> {
-        match part(node, name)?.attribute("Algorithm") {
-            Some(algorithm) if algorithm == is => Ok(()),
-            other => Err(not(&format!("its {name} is {other:?}"))),
-        }
-    };
-    // The signature is to be of the whole manifest but itself, which is hashed as the
-    // canonical form of XML writes it.
-    let signature = part(document.root_element(), "Signature")?;
-    let signed = part(signature, "SignedInfo")?;
-    algorithm(signed, "CanonicalizationMethod", CANONICAL)?;
-    algorithm(signed, "SignatureMethod", ECDSA_SHA384)?;
-    let reference = part(signed, "Reference")?;
-    if reference.attribute("URI") != Some("") {
-        return Err(not("it is not of the whole manifest"));
-    }
-    let transforms = part(reference, "Transforms")?
-        .children()
-        .filter(Node::is_element);
-    let transforms: Vec<_> = transforms
-        .map(|transform| transform.attribute("Algorithm"))
-        .collect();
-    if transforms != [Some(ENVELOPED), Some(CANONICAL)] {
-        return Err(not(&format!("it is of {transforms:?}")));
-    }
-    algorithm(reference, "DigestMethod", SHA384_DIGEST)?;
-    // Canonical XML 1.1 writes what 1.0 does but for attributes of the `xml:` namespace of an
-    // element that is written without its parents: the root has them all here.
-    let whole = canonicalize(document.root(), Algorithm::Inclusive, &[], Some(signature));
-    if digest(&SHA384, &whole).as_ref() != decode(part(reference, "DigestValue")?)? {
-        return Err(not("it is of another manifest"));
-    }
-
-    let certificates = manifest_certificates(document)?;
-    let key =
-        verify_chain(&certificates, MANIFEST_ROOT, 0, statuses, now).map_err(
-            |error| match error {
-                Error::Revoked(_) => error,
-                other => not(&other.to_string()),
-            },
-        )?;
-    let signed = canonicalize(signed, Algorithm::Inclusive, &[], None);
-    UnparsedPublicKey::new(&ECDSA_P384_SHA384_FIXED, key)
-        .verify(&signed, &decode(part(signature, "SignatureValue")?)?)
-        .map_err(|_| not("the signature is not of the key"))
-}
-
-/// The measurements a manifest says a GPU has, by number: for each that it says is to be
-/// checked, the values it may have. It is to be of `version`, and signed by NVIDIA.
-fn manifest(
-    document: &[u8],
+/// The measurements of `manifest`, read from its document: it is to be of `version`, and
+/// signed by NVIDIA, whole, with the key of the first of the certificates it holds, which
+/// are to lead to NVIDIA's root.
+fn signed(
+    manifest: &Manifest,
     version: &str,
     statuses: &[Vec<u8>],
     now: SystemTime,
 ) -> Result<BTreeMap<u32, Vec<Vec<u8>>>, Error> {
-    let not = |why: &str| Error::NotAManifest(why.to_string());
-    let text = std::str::from_utf8(document).map_err(|error| not(&error.to_string()))?;
-    let document = Document::parse(text).map_err(|error| not(&error.to_string()))?;
-    verify_manifest_signature(&document, statuses, now)?;
-    let named = |name: &'static str| {
-        let mut elements = document.descendants();
-        move || elements.find(|element| element.tag_name().name() == name)
-    };
-    let meta = named("Meta")().ok_or(not("it does not say what it is of"))?;
-    let of = meta.attribute("colloquialVersion").unwrap_or_default();
-    if !of.eq_ignore_ascii_case(version) {
+    let not = |why: &str| Error::ManifestSignature(why.to_string());
+    let text = std::str::from_utf8(&manifest.document).map_err(|error| not_a_manifest(&error))?;
+    let SoftwareIdentity { signature, .. } =
+        quick_xml::de::from_str(text).map_err(|error| not_a_manifest(&error))?;
+
+    // The signature is to be of the whole manifest but itself, in the one way NVIDIA signs.
+    let reference = &signature.signed.reference;
+    let transforms = reference.transforms.transforms.iter();
+    let transforms: Vec<_> = transforms
+        .map(|transform| &transform.algorithm[..])
+        .collect();
+    if signature.signed.canonical.algorithm != CANONICAL
+        || signature.signed.signature.algorithm != ECDSA_SHA384
+        || reference.digest.algorithm != SHA384_DIGEST
+        || !reference.uri.is_empty()
+        || transforms != [ENVELOPED, CANONICAL]
+    {
+        return Err(not("it is not signed as NVIDIA does"));
+    }
+
+    // What is hashed and what is signed are as the canonical form of XML writes them: that
+    // of 1.1 is what 1.0 writes but for attributes of the `xml:` namespace of an element
+    // that is written without its parents, and the root has them all here.
+    let document = Document::parse(text).map_err(|error| not_a_manifest(&error))?;
+    let node = part(document.root_element(), "Signature");
+    let info = node.and_then(|node| part(node, "SignedInfo"));
+    let info = info.ok_or_else(|| not("it has none"))?;
+    let whole = canonicalize(document.root(), Algorithm::Inclusive, &[], node);
+    if digest(&SHA384, &whole).as_ref() != reference.value.0 {
+        return Err(not("it is of another manifest"));
+    }
+    let certificates = signature.key.data.certificates;
+    let certificates: Vec<_> = certificates.into_iter().map(|der| der.0).collect();
+    let key = verify_chain(&certificates, MANIFEST_ROOT, 0, statuses, now);
+    let key = key.map_err(|error| match error {
+        Error::Revoked(_) => error,
+        other => not(&other.to_string()),
+    })?;
+    let info = canonicalize(info, Algorithm::Inclusive, &[], None);
+    UnparsedPublicKey::new(&ECDSA_P384_SHA384_FIXED, key)
+        .verify(&info, &signature.value.0)
+        .map_err(|_| not("the signature is not of the key"))?;
+
+    let manifest = Manifest::parse(&manifest.document)?;
+    if !manifest.version.eq_ignore_ascii_case(version) {
         return Err(Error::ManifestVersion {
-            manifest: of.to_string(),
+            manifest: manifest.version,
             gpu: version.to_string(),
         });
     }
-    let mut measurements = BTreeMap::new();
-    let mut resources = named("Resource");
-    while let Some(resource) = resources() {
-        let attribute = |name: &str| {
-            let mut attributes = resource.attributes();
-            let attribute = attributes.find(|attribute| attribute.name() == name);
-            attribute.map(|attribute| attribute.value())
-        };
-        if attribute("active") != Some("True") {
-            continue;
-        }
-        let number = |name| attribute(name).and_then(|value| value.parse::<u32>().ok());
-        let index = number("index").ok_or(not("a measurement has no number"))?;
-        let alternatives = number("alternatives").ok_or(not("a measurement has no values"))?;
-        let mut values = Vec::new();
-        for alternative in 0..alternatives {
-            let hex = attribute(&format!("Hash{alternative}")).unwrap_or_default();
-            let digits = hex.as_bytes().chunks(2);
-            let value: Option<Vec<u8>> = digits
-                .map(|digits| u8::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok())
-                .collect();
-            values.push(
-                value
-                    .filter(|_| !hex.is_empty())
-                    .ok_or(not("a value is not hex"))?,
-            );
-        }
-        measurements.insert(index, values);
-    }
-    Ok(measurements)
+    Ok(manifest.measurements)
 }
 
 /// Bytes still to read, little-endian. `what` names the part being read, for the error if
@@ -662,9 +743,10 @@ mod tests {
 
     #[test]
     fn what_is_not_evidence_is_refused() {
+        let manifest = Manifest::default();
         let manifests = Collateral {
-            driver: b"",
-            vbios: b"",
+            driver: &manifest,
+            vbios: &manifest,
             statuses: &[],
         };
         let evidence = Evidence {
@@ -679,7 +761,6 @@ mod tests {
             Report::parse(&evidence.report),
             Err(Error::NotAReport(_))
         ));
-        let unsigned = manifest(b"<a/>", "1", &[], SystemTime::now());
-        assert!(matches!(unsigned, Err(Error::ManifestSignature(_))));
+        assert!(Manifest::parse(b"<a/>").is_err());
     }
 }

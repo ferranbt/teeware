@@ -11,6 +11,8 @@ repository.workspace = true
 [dependencies]
 base64 = "0.22.1"
 der = "0.7"
+hex = "0.4"
+quick-xml = { version = "0.37", features = ["serialize"] }
 ring = "0.17"
 roxmltree = "0.21"
 serde = { version = "1.0", features = ["derive"] }

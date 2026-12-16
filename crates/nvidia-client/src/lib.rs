@@ -4,6 +4,9 @@
 use base64::prelude::*;
 use der::{Decode, Encode};
 use reqwest_middleware::{ClientBuilder, ClientWithMiddleware};
+use serde::Deserialize;
+use serde_with::{base64::Base64, hex::Hex, serde_as};
+use teeware_nvidia_verifier::Manifest;
 use x509_cert::Certificate;
 use x509_ocsp::{
     builder::OcspRequestBuilder, BasicOcspResponse, CertStatus, OcspResponse, Request,
@@ -24,15 +27,15 @@ impl Default for NvidiaClient {
     }
 }
 
-/// A reference integrity manifest: what NVIDIA says a firmware or a driver measures as.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Rim {
-    /// Which, as `NV_GPU_DRIVER_GH100_535.104.05`.
-    pub id: String,
-    /// How `document` is written: `TCG` is signed XML, `CORIM` signed CBOR.
-    pub format: String,
-    /// The manifest, signed by NVIDIA: the signature is for who uses it to check.
-    pub document: Vec<u8>,
+/// What the service of manifests answers with.
+#[serde_as]
+#[derive(Deserialize)]
+struct RimAnswer {
+    id: String,
+    #[serde_as(as = "Base64")]
+    rim: Vec<u8>,
+    #[serde_as(as = "Hex")]
+    sha256: Vec<u8>,
 }
 
 /// What NVIDIA's responder says of a certificate.
@@ -59,28 +62,20 @@ impl NvidiaClient {
     }
 
     /// The manifest `id`, as the service has it: it is the one asked for, and whole.
-    pub async fn get_rim(&self, id: &str) -> eyre::Result<Rim> {
+    pub async fn get_rim(&self, id: &str) -> eyre::Result<Manifest> {
         let response = self.client.get(format!("{RIM_URL}/{id}")).send().await?;
         let answer = response.error_for_status()?.bytes().await?;
-        let answer: serde_json::Value = serde_json::from_slice(&answer)?;
-        let field = |name| {
-            answer[name]
-                .as_str()
-                .ok_or_else(|| eyre::eyre!("no {name}"))
-        };
-        let document = BASE64_STANDARD.decode(field("rim")?)?;
-        let digest = ring::digest::digest(&ring::digest::SHA256, &document);
-        let digest: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        let answer: RimAnswer = serde_json::from_slice(&answer)?;
         eyre::ensure!(
-            field("id")? == id,
+            answer.id == id,
             "the service answered with another manifest"
         );
-        eyre::ensure!(field("sha256")? == digest, "the manifest is not whole");
-        Ok(Rim {
-            id: id.into(),
-            format: field("rim_format")?.into(),
-            document,
-        })
+        let digest = ring::digest::digest(&ring::digest::SHA256, &answer.rim);
+        eyre::ensure!(
+            digest.as_ref() == answer.sha256,
+            "the manifest is not whole"
+        );
+        Ok(Manifest::parse(&answer.rim)?)
     }
 
     /// Asks NVIDIA's responder whether `certificate` is revoked. Both are DER, and `issuer`
@@ -143,35 +138,33 @@ mod tests {
     use super::*;
     use teeware_test_support::{new_test_http_client, testdata_dir};
 
-    // These run against NVIDIA's services: see the README.
-
-    /// The manifest of a driver for the H100, which is there to stay.
+    /// The manifest of a driver for the H100.
     const DRIVER: &str = "NV_GPU_DRIVER_GH100_535.104.05";
+
+    macro_rules! new_test_client {
+        () => {
+            NvidiaClient::new(new_test_http_client(&testdata_dir!("")))
+        };
+    }
 
     #[tokio::test]
     async fn a_manifest_is_fetched() -> eyre::Result<()> {
-        let client = NvidiaClient::new(new_test_http_client(&testdata_dir!("")));
+        let client = new_test_client!();
         let rim = client.get_rim(DRIVER).await?;
-        assert_eq!(rim.format, "TCG");
-        assert!(rim.document.starts_with(b"<SoftwareIdentity"));
+
+        assert!(!rim.version.is_empty());
+        assert!(!rim.measurements.is_empty());
         Ok(())
     }
 
     #[tokio::test]
     async fn a_certificate_is_not_revoked() -> eyre::Result<()> {
-        let client = NvidiaClient::new(new_test_http_client(&testdata_dir!("")));
-        // A manifest holds the certificates of who signed it, the signer first: reading a
-        // manifest is the verifier's, this is only to have certificates of NVIDIA's.
-        let rim = String::from_utf8(client.get_rim(DRIVER).await?.document)?;
-        let mut certificates = rim.split("X509Certificate>").skip(1).step_by(2);
-        let mut next = || {
-            let certificate = certificates.next().and_then(|text| text.split('<').next());
-            let certificate: String = certificate.unwrap_or_default().split_whitespace().collect();
-            eyre::Ok(BASE64_STANDARD.decode(certificate)?)
-        };
-        let (signer, issuer) = (next()?, next()?);
+        let client = new_test_client!();
+        // A manifest holds the certificates of who signed it: this is to have some of NVIDIA's.
+        let rim = client.get_rim(DRIVER).await?;
+        let (signer, issuer) = (&rim.certificates[0], &rim.certificates[1]);
 
-        let answer = client.get_certificate_status(&signer, &issuer).await?;
+        let answer = client.get_certificate_status(signer, issuer).await?;
         assert_eq!(answer.status, Status::Good);
         assert!(!answer.response.is_empty());
         Ok(())
