@@ -6,11 +6,9 @@ use der::{Decode, Encode};
 use reqwest_middleware::{ClientBuilder, ClientWithMiddleware};
 use serde::Deserialize;
 use serde_with::{base64::Base64, hex::Hex, serde_as};
-use teeware_nvidia_verifier::Manifest;
+use teeware_nvidia_verifier::{CertificateStatus, Manifest};
 use x509_cert::Certificate;
-use x509_ocsp::{
-    builder::OcspRequestBuilder, BasicOcspResponse, CertStatus, OcspResponse, Request,
-};
+use x509_ocsp::{builder::OcspRequestBuilder, Request};
 
 const RIM_URL: &str = "https://rim.attestation.nvidia.com/v1/rim";
 const OCSP_URL: &str = "https://ocsp.ndis.nvidia.com";
@@ -36,24 +34,6 @@ struct RimAnswer {
     rim: Vec<u8>,
     #[serde_as(as = "Hex")]
     sha256: Vec<u8>,
-}
-
-/// What NVIDIA's responder says of a certificate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Status {
-    Good,
-    Revoked,
-    Unknown,
-}
-
-/// The answer to whether a certificate is revoked.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CertificateStatus {
-    /// What `response` says. The response's signature is not checked here: it is for who
-    /// relies on the status to check, as with any other collateral.
-    pub status: Status,
-    /// The OCSP response, DER, signed by NVIDIA's responder.
-    pub response: Vec<u8>,
 }
 
 impl NvidiaClient {
@@ -93,9 +73,7 @@ impl NvidiaClient {
         );
         let asked = Request::from_cert::<sha1::Sha1>(&issuer, &certificate)
             .map_err(|error| eyre::eyre!("{error}"))?;
-        let request = OcspRequestBuilder::default()
-            .with_request(asked.clone())
-            .build();
+        let request = OcspRequestBuilder::default().with_request(asked).build();
         // As a GET, the request is the end of the address, in base64.
         let request: String = BASE64_STANDARD
             .encode(request.to_der()?)
@@ -114,22 +92,7 @@ impl NvidiaClient {
             .await?
             .to_vec();
 
-        let bytes = OcspResponse::from_der(&response)?.response_bytes;
-        let bytes = bytes.ok_or_else(|| eyre::eyre!("the responder did not answer"))?;
-        let basic = BasicOcspResponse::from_der(bytes.response.as_bytes())?;
-        let mut answers = basic.tbs_response_data.responses.iter();
-        let answer = answers.find(|answer| answer.cert_id == asked.req_cert);
-        let status = match answer.map(|answer| &answer.cert_status) {
-            Some(CertStatus::Good(_)) => Status::Good,
-            Some(CertStatus::Revoked(_)) => Status::Revoked,
-            Some(CertStatus::Unknown(_)) => Status::Unknown,
-            None => {
-                return Err(eyre::eyre!(
-                    "the responder answered for another certificate"
-                ))
-            }
-        };
-        Ok(CertificateStatus { status, response })
+        Ok(CertificateStatus::parse(&response)?)
     }
 }
 
@@ -165,8 +128,7 @@ mod tests {
         let (signer, issuer) = (&rim.certificates[0], &rim.certificates[1]);
 
         let answer = client.get_certificate_status(signer, issuer).await?;
-        assert_eq!(answer.status, Status::Good);
-        assert!(!answer.response.is_empty());
+        assert_eq!(answer.status, teeware_nvidia_verifier::Status::Good);
         Ok(())
     }
 }

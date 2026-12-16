@@ -407,8 +407,7 @@ nvml.nvmlShutdown()
         // And says who is not to be revoked: NVIDIA's responder is asked of each.
         let mut statuses = Vec::new();
         for [certificate, issuer] in certificates(&evidence, &driver, &vbios)? {
-            let status = client.get_certificate_status(&certificate, &issuer).await?;
-            statuses.push(status.response);
+            statuses.push(client.get_certificate_status(&certificate, &issuer).await?);
         }
         let collateral = Collateral {
             driver: &driver,

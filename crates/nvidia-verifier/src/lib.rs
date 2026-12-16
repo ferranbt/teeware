@@ -19,7 +19,7 @@
 //!
 //! // One answer of NVIDIA's responder for each of these.
 //! let asked = certificates(&evidence, &driver, &vbios)?;
-//! # let statuses: Vec<Vec<u8>> = todo!();
+//! # let statuses: Vec<teeware_nvidia_verifier::CertificateStatus> = todo!();
 //! let collateral = Collateral { driver: &driver, vbios: &vbios, statuses: &statuses };
 //! let report = verify(&evidence, &nonce, &collateral, std::time::SystemTime::now())?;
 //! # Ok(())
@@ -92,6 +92,8 @@ pub enum Error {
     CertificateIssuer(usize),
     #[error("the certificate {0} is not signed by the one after it")]
     CertificateSignature(usize),
+    #[error("not an answer of a responder on a certificate")]
+    NotAStatus,
     #[error("the certificate of {0} is revoked, or NVIDIA does not say that it is not")]
     Revoked(String),
     #[error("the GPU's key is of another firmware than the report names")]
@@ -427,9 +429,55 @@ pub struct Collateral<'a> {
     pub driver: &'a Manifest,
     /// That of the VBIOS: [`Report::vbios_manifest`].
     pub vbios: &'a Manifest,
-    /// The answers of NVIDIA's responder on whether a certificate is revoked (OCSP, DER), in
-    /// any order: one for each of [`certificates`].
-    pub statuses: &'a [Vec<u8>],
+    /// The answers of NVIDIA's responder on whether a certificate is revoked, in any order:
+    /// one for each of [`certificates`].
+    pub statuses: &'a [CertificateStatus],
+}
+
+/// What a responder says of a certificate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Good,
+    Revoked,
+    Unknown,
+}
+
+/// An answer of NVIDIA's responder on whether a certificate is revoked (OCSP).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertificateStatus {
+    /// What it says.
+    pub status: Status,
+    /// The answer as the responder signed it, DER. [`verify`] reads it again from this, and
+    /// relies on nothing else here.
+    pub document: Vec<u8>,
+}
+
+impl CertificateStatus {
+    /// Reads an answer. Its signature is not checked here, nor which certificate it is of:
+    /// [`verify`] does.
+    pub fn parse(document: &[u8]) -> Result<Self, Error> {
+        let answer = answer(document).ok_or(Error::NotAStatus)?;
+        let mut statuses = answer.tbs_response_data.responses.iter();
+        let status = match statuses.next().map(|single| &single.cert_status) {
+            Some(CertStatus::Good(_)) => Status::Good,
+            Some(CertStatus::Revoked(_)) => Status::Revoked,
+            _ => Status::Unknown,
+        };
+        Ok(Self {
+            status,
+            document: document.to_vec(),
+        })
+    }
+}
+
+/// What a responder answers with, if it did: `document` is all of what it sent.
+fn answer(document: &[u8]) -> Option<BasicOcspResponse> {
+    use der::Decode;
+
+    let response = OcspResponse::from_der(document).ok()?;
+    let answered = response.response_status == OcspResponseStatus::Successful;
+    let bytes = response.response_bytes.filter(|_| answered)?;
+    BasicOcspResponse::from_der(bytes.response.as_bytes()).ok()
 }
 
 /// The certificates that are not to be revoked, each with that of its issuer, DER: those
@@ -510,7 +558,7 @@ fn verify_chain(
     certificates: &[Vec<u8>],
     root: &[u8],
     revocable: usize,
-    statuses: &[Vec<u8>],
+    statuses: &[CertificateStatus],
     now: SystemTime,
 ) -> Result<Vec<u8>, Error> {
     let since = now.duration_since(UNIX_EPOCH).unwrap_or_default();
@@ -538,7 +586,7 @@ fn verify_chain(
             .verify_signature(Some(issuer.public_key()))
             .map_err(|_| Error::CertificateSignature(i))?;
         // The root is what is trusted: there is no one to say that it is revoked.
-        let good = |status: &Vec<u8>| is_good(status, certificate, issuer, since, now);
+        let good = |status: &CertificateStatus| is_good(status, certificate, issuer, since, now);
         if (revocable..chain.len() - 1).contains(&i) && !statuses.iter().any(good) {
             return Err(Error::Revoked(certificate.subject().to_string()));
         }
@@ -549,21 +597,15 @@ fn verify_chain(
 /// Whether `status`, an answer of a responder (OCSP), says at the time `now` that
 /// `certificate` is not revoked, signed by its `issuer` or by whom the issuer has do so.
 fn is_good(
-    status: &[u8],
+    status: &CertificateStatus,
     certificate: &X509Certificate,
     issuer: &X509Certificate,
     since: Duration,
     now: ASN1Time,
 ) -> bool {
-    use der::{Decode, Encode};
+    use der::Encode;
 
-    let Ok(response) = OcspResponse::from_der(status) else {
-        return false;
-    };
-    let answered = response.response_status == OcspResponseStatus::Successful;
-    let basic = response.response_bytes.filter(|_| answered);
-    let basic = basic.and_then(|bytes| BasicOcspResponse::from_der(bytes.response.as_bytes()).ok());
-    let Some(basic) = basic else {
+    let Some(basic) = answer(&status.document) else {
         return false;
     };
 
@@ -644,7 +686,7 @@ fn part<'a, 'input>(of: Node<'a, 'input>, name: &str) -> Option<Node<'a, 'input>
 fn signed(
     manifest: &Manifest,
     version: &str,
-    statuses: &[Vec<u8>],
+    statuses: &[CertificateStatus],
     now: SystemTime,
 ) -> Result<BTreeMap<u32, Vec<Vec<u8>>>, Error> {
     let not = |why: &str| Error::ManifestSignature(why.to_string());
