@@ -11,6 +11,8 @@ members = [
     "crates/dcap",
     "crates/sev-snp",
     "crates/kds-client",
+    "crates/attested-tls",
+    "crates/attested-tls-proxy",
     "crates/tss-client",
     "crates/tss-client-gcp",
     "crates/tss-client-azure",

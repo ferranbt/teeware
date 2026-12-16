@@ -1,0 +1,29 @@
+[package]
+name = "teeware-attested-tls"
+description = "TLS whose certificate carries the evidence of the TEE that holds its key, checked in the handshake"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+exclude = ["testdata"]
+
+[dependencies]
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+rcgen = "0.13"
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+serde = { version = "1.0", features = ["derive"] }
+teeware-dcap.workspace = true
+teeware-pcs-client = { path = "../pcs-client", version = "0.2.0" }
+teeware-sev-snp = { path = "../sev-snp", version = "0.2.0" }
+teeware-tsm-configfs = { path = "../tsm-configfs", version = "0.2.0" }
+thiserror.workspace = true
+time = "0.3"
+x509-parser = "0.17.0"
+
+[dev-dependencies]
+eyre = "0.6"
+teeware-test-support.workspace = true
+tokio = { version = "1", features = ["macros", "rt"] }

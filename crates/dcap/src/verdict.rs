@@ -6,7 +6,7 @@ use crate::collateral::signer_not_revoked;
 use crate::{Error, QeIdentity, Quote, Tcb, TcbInfo, TcbStatus};
 
 /// What Intel publishes that a quote is checked against, as its service hands it out.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Collateral {
     /// The TCB info for the platform's family ([`Quote::fmspc`]): the response's body.
     pub tcb_info: Vec<u8>,
