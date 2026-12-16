@@ -13,6 +13,9 @@ members = [
     "crates/kds-client",
     "crates/attested-tls",
     "crates/attested-tls-proxy",
+    "crates/nvidia-client",
+    "crates/nvidia-verifier",
+    "crates/nvml",
     "crates/tss-client",
     "crates/tss-client-gcp",
     "crates/tss-client-azure",
@@ -23,6 +26,10 @@ members = [
     "crates/test-support",
     "crates/measure",
     "examples/gcp-attest",
+    "examples/gpu-attest",
+    "examples/tdx-quote",
+    "examples/verify-offline",
+    "examples/predict-measurements",
 ]
 resolver = "2"
 
@@ -36,3 +43,5 @@ teeware-tss-serde-derive = { path = "crates/tss-serde-derive", version = "0.2.0"
 teeware-test-support = { path = "crates/test-support", version = "0.2.0" }
 teeware-tss-client = { path = "crates/tss-client", version = "0.2.0" }
 teeware-dcap = { path = "crates/dcap", version = "0.2.0" }
+teeware-nvidia-client = { path = "crates/nvidia-client", version = "0.2.0" }
+teeware-nvidia-verifier = { path = "crates/nvidia-verifier", version = "0.2.0" }

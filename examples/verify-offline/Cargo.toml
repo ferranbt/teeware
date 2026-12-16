@@ -1,0 +1,11 @@
+[package]
+name = "verify-offline"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+eyre.workspace = true
+teeware-dcap = { path = "../../crates/dcap" }
