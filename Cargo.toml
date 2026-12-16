@@ -21,6 +21,9 @@ members = [
     "crates/test-support",
     "crates/measure",
     "examples/gcp-attest",
+    "examples/tdx-quote",
+    "examples/verify-offline",
+    "examples/predict-measurements",
 ]
 resolver = "2"
 
