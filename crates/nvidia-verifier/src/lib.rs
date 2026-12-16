@@ -27,18 +27,21 @@
 //! ```
 //!
 
-use base64::prelude::*;
+mod types;
+
 use ring::{
     digest::{self, digest, SHA384},
     signature::{UnparsedPublicKey, ECDSA_P384_SHA384_FIXED},
 };
 use roxmltree::{Document, Node};
 use serde::{Deserialize, Serialize};
-use serde_with::{base64::Base64, hex::Hex, serde_as, DisplayFromStr};
+use serde_with::{base64::Base64, hex::Hex, serde_as};
 use std::{
     collections::BTreeMap,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use types::SoftwareIdentity;
+pub use types::{Manifest, Report};
 use ua_cryptography_xml_c14n::{canonicalize, Algorithm};
 use x509_ocsp::{BasicOcspResponse, CertStatus, OcspResponse, OcspResponseStatus};
 use x509_parser::{
@@ -63,25 +66,13 @@ const SHA384_DIGEST: &str = "http://www.w3.org/2001/04/xmldsig-more#sha384";
 /// The size of the nonce a report is asked with.
 pub const NONCE_SIZE: usize = 32;
 
-const REQUEST_SIZE: usize = 37;
-const SIGNATURE_SIZE: usize = 96;
-
-/// The fields of what the report says of the GPU (`OPAQUE_FIELD_ID_*`).
-const DRIVER_VERSION: u16 = 3;
-const VBIOS_VERSION: u16 = 6;
-const NVDEC0_STATUS: u16 = 11;
-const CHIP_SKU: u16 = 15;
-const PROJECT: u16 = 17;
-const PROJECT_SKU: u16 = 18;
-const FIRMWARE: u16 = 20;
-
 /// Where the certificate of a GPU has the firmware its key is of (TCG DICE `TcbInfo`).
 const FIRMWARE_OID: &str = "2.23.133.5.4.1";
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
-    #[error("not a report of a GPU: its {0} cannot be read")]
-    NotAReport(&'static str),
+    #[error("not a report of a GPU")]
+    NotAReport,
     #[error("not the certificates of a GPU: {0}")]
     Certificates(String),
     #[error("the certificates do not end in NVIDIA's root")]
@@ -134,292 +125,6 @@ pub struct Evidence {
     #[serde_as(as = "Base64")]
     #[serde(rename = "certificate")]
     pub certificates: Vec<u8>,
-}
-
-/// The report of a GPU: the answer of its firmware to a request for its measurements (SPDM
-/// `GET_MEASUREMENTS`), which it signs with the request.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Report {
-    /// The nonce it was asked with.
-    pub nonce: [u8; NONCE_SIZE],
-    /// What the GPU measured of its firmware and of the driver, by the number a manifest
-    /// gives each, from 0.
-    pub measurements: BTreeMap<u32, Vec<u8>>,
-    /// The version of the driver, such as `620.70.10`.
-    pub driver_version: String,
-    /// The version of the VBIOS, such as `96.00.db.00.02`.
-    pub vbios_version: String,
-    /// The board, which with the version of the VBIOS names its manifest.
-    pub project: String,
-    pub project_sku: String,
-    pub chip_sku: String,
-    /// The firmware that runs the GPU, as a hash: the GPU's key is of it.
-    pub firmware: Vec<u8>,
-    /// Whether the video decoder is on: the measurement 35 is of it, and is checked only then.
-    pub video_decoder: bool,
-    /// The request and the answer, which the GPU signed, and its signature.
-    signed: Vec<u8>,
-    signature: Vec<u8>,
-}
-
-impl Report {
-    pub fn parse(report: &[u8]) -> Result<Self, Error> {
-        let signed = report.len().checked_sub(SIGNATURE_SIZE);
-        let signed = signed.ok_or(Error::NotAReport("signature"))?;
-        let (signed, signature) = report.split_at(signed);
-
-        // The request: the version of the protocol, the code of the request, two parameters,
-        // the nonce, and the slot of the key to sign with.
-        let mut reader = Reader(signed);
-        let request = reader.take(REQUEST_SIZE, "request")?;
-        let nonce = request[4..4 + NONCE_SIZE].try_into().unwrap();
-
-        // The answer: the same four bytes, then the measurements.
-        reader.take(4, "answer")?;
-        let blocks = reader.number(1, "measurements")?;
-        let size = reader.number(3, "measurements")?;
-        let mut record = Reader(reader.take(size, "measurements")?);
-        let mut measurements = BTreeMap::new();
-        for _ in 0..blocks {
-            // Its number, from 1, and the specification it is written by, then as that one
-            // (DMTF) says: what it is of, and its value.
-            let index = record.number(1, "measurements")? as u32;
-            record.take(1, "measurements")?;
-            let size = record.number(2, "measurements")?;
-            let mut block = Reader(record.take(size, "measurements")?);
-            block.take(1, "measurements")?;
-            let size = block.number(2, "measurements")?;
-            let value = block.take(size, "measurements")?.to_vec();
-            let index = index
-                .checked_sub(1)
-                .ok_or(Error::NotAReport("measurements"))?;
-            measurements.insert(index, value);
-        }
-        // A nonce of the GPU's own, then what it says of itself.
-        reader.take(NONCE_SIZE, "nonce")?;
-        let size = reader.number(2, "description")?;
-        let fields = fields(reader.take(size, "description")?)?;
-        let text = |field: u16, what| -> Result<String, Error> {
-            let value = fields.get(&field).ok_or(Error::NotAReport(what))?;
-            let text = String::from_utf8_lossy(value);
-            Ok(text.trim_end_matches('\0').to_string())
-        };
-        let vbios = fields.get(&VBIOS_VERSION);
-        let vbios = vbios.ok_or(Error::NotAReport("version of the VBIOS"))?;
-        let video_decoder = match fields.get(&NVDEC0_STATUS).and_then(|status| status.first()) {
-            Some(0xaa) => true,
-            Some(0x55) => false,
-            _ => return Err(Error::NotAReport("state of the video decoder")),
-        };
-        Ok(Self {
-            nonce,
-            measurements,
-            driver_version: text(DRIVER_VERSION, "version of the driver")?,
-            vbios_version: vbios_version(vbios)?,
-            project: text(PROJECT, "project")?,
-            project_sku: text(PROJECT_SKU, "project")?,
-            chip_sku: text(CHIP_SKU, "chip")?,
-            firmware: fields
-                .get(&FIRMWARE)
-                .ok_or(Error::NotAReport("firmware"))?
-                .to_vec(),
-            video_decoder,
-            signed: signed.to_vec(),
-            signature: signature.to_vec(),
-        })
-    }
-
-    /// The name of the manifest of its driver, for a GPU of the architecture `arch`, as
-    /// [`Evidence::arch`] has it.
-    pub fn driver_manifest(&self, arch: &str) -> Result<String, Error> {
-        match arch {
-            "HOPPER" => Ok(format!("NV_GPU_DRIVER_GH100_{}", self.driver_version)),
-            other => Err(Error::Architecture(other.to_string())),
-        }
-    }
-
-    /// The name of the manifest of its VBIOS.
-    pub fn vbios_manifest(&self) -> String {
-        let (project, sku, chip) = (&self.project, &self.project_sku, &self.chip_sku);
-        let version = self.vbios_version.replace('.', "").to_uppercase();
-        format!("NV_GPU_VBIOS_{project}_{sku}_{chip}_{version}")
-    }
-}
-
-/// What the report says of the GPU, by field. With the header `NVDAOD`, of twelve bytes, each
-/// field is its number, the type of its value and its size; without, its number and its size.
-fn fields(description: &[u8]) -> Result<BTreeMap<u16, &[u8]>, Error> {
-    let typed = description.starts_with(b"NVDAOD");
-    let mut reader = Reader(description);
-    reader.take(12 * typed as usize, "description")?;
-    let mut fields = BTreeMap::new();
-    while !reader.0.is_empty() {
-        let field = reader.number(2, "description")? as u16;
-        reader.take(2 * typed as usize, "description")?;
-        let size = reader.number(2, "description")?;
-        fields.insert(field, reader.take(size, "description")?);
-    }
-    Ok(fields)
-}
-
-/// The version of a VBIOS as it is written, such as `96.00.db.00.02`, from the eight bytes
-/// the report has: its fourth to first, then its fifth.
-fn vbios_version(field: &[u8]) -> Result<String, Error> {
-    let [a, b, c, d, e, ..] = field else {
-        return Err(Error::NotAReport("version of the VBIOS"));
-    };
-    Ok(format!("{d:02x}.{c:02x}.{b:02x}.{a:02x}.{e:02x}"))
-}
-
-/// A reference manifest of NVIDIA: what it says a driver or a VBIOS measures as.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Manifest {
-    /// The version of what it is of, such as `620.70.10`.
-    pub version: String,
-    /// The measurements that are to be checked, by number: the values each may have.
-    pub measurements: BTreeMap<u32, Vec<Vec<u8>>>,
-    /// The certificates of who signed it, DER, the signer's first.
-    pub certificates: Vec<Vec<u8>>,
-    /// The manifest as NVIDIA signed it, XML. [`verify`] reads it again from this, and
-    /// relies on nothing else here.
-    pub document: Vec<u8>,
-}
-
-impl Manifest {
-    /// Reads a manifest. Its signature is not checked here: [`verify`] does.
-    pub fn parse(document: &[u8]) -> Result<Self, Error> {
-        let text = std::str::from_utf8(document).map_err(|error| not_a_manifest(&error))?;
-        let identity: SoftwareIdentity =
-            quick_xml::de::from_str(text).map_err(|error| not_a_manifest(&error))?;
-        let mut measurements = BTreeMap::new();
-        for resource in identity.payload.resources {
-            if resource.active == "True" {
-                let value = |n| hex::decode(resource.attributes.get(&format!("@Hash{n}"))?).ok();
-                let values: Option<Vec<_>> = (0..resource.alternatives).map(value).collect();
-                let values = values.ok_or_else(|| not_a_manifest(&"a measurement has no value"))?;
-                measurements.insert(resource.index, values);
-            }
-        }
-        let certificates = identity.signature.key.data.certificates;
-        Ok(Self {
-            version: identity.meta.version,
-            measurements,
-            certificates: certificates.into_iter().map(|der| der.0).collect(),
-            document: document.to_vec(),
-        })
-    }
-}
-
-/// A manifest as it is written (a TCG reference integrity manifest, XML): only what is read
-/// of it.
-#[derive(Deserialize)]
-struct SoftwareIdentity {
-    #[serde(rename = "Meta")]
-    meta: Meta,
-    #[serde(rename = "Payload")]
-    payload: Payload,
-    #[serde(rename = "Signature")]
-    signature: Signature,
-}
-
-#[derive(Deserialize)]
-struct Meta {
-    #[serde(rename = "@colloquialVersion")]
-    version: String,
-}
-
-#[derive(Deserialize)]
-struct Payload {
-    #[serde(rename = "Resource", default)]
-    resources: Vec<Resource>,
-}
-
-/// A measurement: whether it is to be checked, and the values it may have, which are the
-/// attributes `Hash0`, `Hash1` and so on, as many as `alternatives`.
-#[serde_as]
-#[derive(Deserialize)]
-struct Resource {
-    #[serde(rename = "@index")]
-    #[serde_as(as = "DisplayFromStr")]
-    index: u32,
-    #[serde(rename = "@active")]
-    active: String,
-    #[serde(rename = "@alternatives")]
-    #[serde_as(as = "DisplayFromStr")]
-    alternatives: usize,
-    #[serde(flatten)]
-    attributes: BTreeMap<String, String>,
-}
-
-/// The signature of NVIDIA on a manifest (XML Signature).
-#[derive(Deserialize)]
-struct Signature {
-    #[serde(rename = "SignedInfo")]
-    signed: SignedInfo,
-    #[serde(rename = "SignatureValue")]
-    value: Wrapped,
-    #[serde(rename = "KeyInfo")]
-    key: KeyInfo,
-}
-
-#[derive(Deserialize)]
-struct SignedInfo {
-    #[serde(rename = "CanonicalizationMethod")]
-    canonical: Method,
-    #[serde(rename = "SignatureMethod")]
-    signature: Method,
-    #[serde(rename = "Reference")]
-    reference: Reference,
-}
-
-#[derive(Deserialize)]
-struct Method {
-    #[serde(rename = "@Algorithm")]
-    algorithm: String,
-}
-
-#[derive(Deserialize)]
-struct Reference {
-    #[serde(rename = "@URI")]
-    uri: String,
-    #[serde(rename = "Transforms")]
-    transforms: Transforms,
-    #[serde(rename = "DigestMethod")]
-    digest: Method,
-    #[serde(rename = "DigestValue")]
-    value: Wrapped,
-}
-
-#[derive(Deserialize)]
-struct Transforms {
-    #[serde(rename = "Transform")]
-    transforms: Vec<Method>,
-}
-
-#[derive(Deserialize)]
-struct KeyInfo {
-    #[serde(rename = "X509Data")]
-    data: X509Data,
-}
-
-#[derive(Deserialize)]
-struct X509Data {
-    #[serde(rename = "X509Certificate")]
-    certificates: Vec<Wrapped>,
-}
-
-/// Base64 as XML has it: over several lines.
-#[derive(Deserialize)]
-#[serde(try_from = "String")]
-struct Wrapped(Vec<u8>);
-
-impl TryFrom<String> for Wrapped {
-    type Error = base64::DecodeError;
-
-    fn try_from(text: String) -> Result<Self, Self::Error> {
-        let text: String = text.split_whitespace().collect();
-        BASE64_STANDARD.decode(text).map(Self)
-    }
 }
 
 /// What NVIDIA's services give to check the evidence of a GPU with.
@@ -496,7 +201,7 @@ pub fn certificates(
         .collect())
 }
 
-fn not_a_manifest(error: &dyn std::fmt::Display) -> Error {
+pub(crate) fn not_a_manifest(error: &dyn std::fmt::Display) -> Error {
     Error::NotAManifest(error.to_string())
 }
 
@@ -742,27 +447,6 @@ fn signed(
     Ok(manifest.measurements)
 }
 
-/// Bytes still to read, little-endian. `what` names the part being read, for the error if
-/// it is cut short.
-struct Reader<'a>(&'a [u8]);
-
-impl<'a> Reader<'a> {
-    fn take(&mut self, size: usize, what: &'static str) -> Result<&'a [u8], Error> {
-        if self.0.len() < size {
-            return Err(Error::NotAReport(what));
-        }
-        let (taken, rest) = self.0.split_at(size);
-        self.0 = rest;
-        Ok(taken)
-    }
-
-    fn number(&mut self, size: usize, what: &'static str) -> Result<usize, Error> {
-        let mut number = [0; 8];
-        number[..size].copy_from_slice(self.take(size, what)?);
-        Ok(u64::from_le_bytes(number) as usize)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -801,7 +485,7 @@ mod tests {
         assert_eq!(refused, Err(Error::UntrustedRoot));
         assert!(matches!(
             Report::parse(&evidence.report),
-            Err(Error::NotAReport(_))
+            Err(Error::NotAReport)
         ));
         assert!(Manifest::parse(b"<a/>").is_err());
     }
