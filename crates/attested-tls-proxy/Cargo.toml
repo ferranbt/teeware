@@ -1,0 +1,25 @@
+[package]
+name = "teeware-attested-tls-proxy"
+description = "A tunnel to a TEE: any client on one side, any server on the other, attested TLS between"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "teeware-proxy"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+eyre = "0.6"
+hex = "0.4"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+teeware-attested-tls = { path = "../attested-tls", version = "0.2.0" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+
+[dev-dependencies]
+rcgen = "0.13"

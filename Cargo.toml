@@ -11,6 +11,8 @@ members = [
     "crates/dcap",
     "crates/sev-snp",
     "crates/kds-client",
+    "crates/attested-tls",
+    "crates/attested-tls-proxy",
     "crates/nvidia-client",
     "crates/nvidia-verifier",
     "crates/nvml",
