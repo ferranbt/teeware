@@ -1,0 +1,26 @@
+[package]
+name = "teeware-nvidia-client"
+description = "Client for NVIDIA's attestation services: the reference values and the revocation status GPU attestations are verified against"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+exclude = ["testdata"]
+
+[dependencies]
+base64 = "0.22.1"
+eyre = "0.6"
+reqwest = { version = "0.12", features = ["__rustls"] }
+reqwest-middleware = "0.4"
+ring = "0.17"
+serde_json = "1.0"
+sha1 = { version = "0.10", features = ["oid"] }
+x509-ocsp = { version = "0.2.1", features = ["builder"] }
+x509-cert = "0.2"
+der = "0.7"
+
+[dev-dependencies]
+teeware-test-support.workspace = true
+tokio = { version = "1.39", features = ["macros", "rt-multi-thread"] }

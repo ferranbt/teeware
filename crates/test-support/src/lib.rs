@@ -54,7 +54,13 @@ pub fn test_platform_or(default: &str) -> String {
 ///
 /// A test that replays and was not recorded on that platform replays what it has, of
 /// `default`: with any platform named, every test of every crate has something to run on.
+///
+/// A test that is of no machine, such as one of a service anyone reaches, has no platform:
+/// with `default` empty its folder is `testdata/<name>`, whatever `TEEWARE_PLATFORM` is.
 pub fn testdata_dir(crate_dir: &str, default: &str, name: &str) -> String {
+    if default.is_empty() {
+        return format!("{crate_dir}/testdata/{name}");
+    }
     let of = |platform: &str| format!("{crate_dir}/testdata/{platform}/{name}");
     let dir = of(&test_platform_or(default));
     match test_tee().is_some() || Path::new(&dir).exists() {
@@ -64,7 +70,8 @@ pub fn testdata_dir(crate_dir: &str, default: &str, name: &str) -> String {
 }
 
 /// The folder of the fixtures of the test this is called in, as [`testdata_dir`] says, of
-/// the crate the test is in. The platform given is the default one: `gcp-tdx` if none is.
+/// the crate the test is in. The platform given is the default one: `gcp-tdx` if none is,
+/// and `""` is for a test of no machine.
 #[macro_export]
 macro_rules! testdata_dir {
     () => {

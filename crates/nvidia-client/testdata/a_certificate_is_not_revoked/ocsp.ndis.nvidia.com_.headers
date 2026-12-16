@@ -1,0 +1,12 @@
+date: Wed, 16 Dec 2026 00:11:55 GMT
+content-type: application/ocsp-response
+transfer-encoding: chunked
+connection: keep-alive
+set-cookie: JSESSIONID=9FDB94A79E442B8AD58B9F05F44E363F; Path=/; Secure; HttpOnly
+x-content-type-options: nosniff
+x-xss-protection: 0
+cache-control: no-cache, no-store, max-age=0, must-revalidate
+pragma: no-cache
+expires: 0
+strict-transport-security: max-age=31536000 ; includeSubDomains
+x-frame-options: DENY
