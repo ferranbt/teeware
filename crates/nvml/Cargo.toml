@@ -10,11 +10,12 @@ repository.workspace = true
 exclude = ["testdata"]
 
 [dependencies]
-base64 = "0.22.1"
 libloading = "0.9"
-serde_json = "1.0"
+teeware-nvidia-verifier.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 eyre = "0.6"
+teeware-nvidia-client.workspace = true
 teeware-test-support.workspace = true
+tokio = { version = "1.39", features = ["macros", "rt-multi-thread"] }

@@ -14,13 +14,11 @@
 //! # Ok::<(), teeware_nvml::Error>(())
 //! ```
 
-use base64::prelude::*;
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
 
 const LIBRARY: &str = "libnvidia-ml.so.1";
 
-/// The size of the nonce a report is asked with.
-pub const NONCE_SIZE: usize = 0x20;
+pub use teeware_nvidia_verifier::{Evidence, NONCE_SIZE};
 
 // The sizes and the places of the fields are those of `nvmlConfComputeGpuAttestationReport_t`
 // and `nvmlConfComputeGpuCertificate_t` in NVIDIA's nvml.h.
@@ -157,59 +155,6 @@ impl Drop for LibraryTransport {
             // SAFETY: the signature is that of nvml.h.
             unsafe { shutdown() };
         }
-    }
-}
-
-/// What a GPU gives to prove what it is, in the fields of NVIDIA's own tools.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Evidence {
-    /// The GPU's architecture, such as `HOPPER`.
-    pub arch: String,
-    /// The nonce the report was asked with.
-    pub nonce: [u8; NONCE_SIZE],
-    /// The report the GPU signed.
-    pub report: Vec<u8>,
-    /// The certificates of the key that signed it, as PEM, the GPU's first.
-    pub certificates: Vec<u8>,
-}
-
-impl Evidence {
-    /// As the JSON of NVIDIA's tools.
-    pub fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({
-            "arch": self.arch,
-            "nonce": self.nonce.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-            "evidence": BASE64_STANDARD.encode(&self.report),
-            "certificate": BASE64_STANDARD.encode(&self.certificates),
-        })
-    }
-
-    pub fn from_json(json: &serde_json::Value) -> Result<Self> {
-        let field = |name: &str| {
-            json[name]
-                .as_str()
-                .ok_or_else(|| Error::Evidence(format!("no {name}")))
-        };
-        let decode = |name: &str| {
-            BASE64_STANDARD
-                .decode(field(name)?)
-                .map_err(|e| Error::Evidence(format!("{name}: {e}")))
-        };
-        let hex = field("nonce")?;
-        let mut nonce = [0; NONCE_SIZE];
-        if hex.len() != 2 * NONCE_SIZE || !hex.is_ascii() {
-            return Err(Error::Evidence("the nonce is not 32 bytes".into()));
-        }
-        for (byte, i) in nonce.iter_mut().zip((0..hex.len()).step_by(2)) {
-            *byte = u8::from_str_radix(&hex[i..i + 2], 16)
-                .map_err(|e| Error::Evidence(format!("nonce: {e}")))?;
-        }
-        Ok(Self {
-            arch: field("arch")?.into(),
-            nonce,
-            report: decode("evidence")?,
-            certificates: decode("certificate")?,
-        })
     }
 }
 
@@ -365,7 +310,8 @@ fn number(b: &[u8], at: usize) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use teeware_test_support::{test_command, testdata_dir};
+    use teeware_nvidia_client::NvidiaClient;
+    use teeware_test_support::{new_test_http_client, test_command, test_now, testdata_dir};
 
     // The library called by name in the TEE, what it is given in hex: it prints 0 and what
     // the call filled, or 1 and the error of the library.
@@ -443,8 +389,74 @@ nvml.nvmlShutdown()
         };
     }
 
+    #[tokio::test]
+    async fn the_evidence_of_a_gpu_is_verified() -> eyre::Result<()> {
+        use teeware_nvidia_verifier::{certificates, verify, Collateral, Error, Report};
+
+        let mut nvml = new_test_nvml!();
+        let nonce = [7; NONCE_SIZE];
+        let evidence = nvml.evidence(0, &nonce)?;
+
+        // The report names the manifests it is to be checked with.
+        let report = Report::parse(&evidence.report)?;
+        let client = NvidiaClient::new(new_test_http_client(&testdata_dir!()));
+        let driver = client
+            .get_rim(&report.driver_manifest(&evidence.arch)?)
+            .await?;
+        let vbios = client.get_rim(&report.vbios_manifest()).await?;
+        // And says who is not to be revoked: NVIDIA's responder is asked of each.
+        let mut statuses = Vec::new();
+        for [certificate, issuer] in certificates(&evidence, &driver.document, &vbios.document)? {
+            let status = client.get_certificate_status(&certificate, &issuer).await?;
+            statuses.push(status.response);
+        }
+        let collateral = Collateral {
+            driver: &driver.document,
+            vbios: &vbios.document,
+            statuses: &statuses,
+        };
+        // The time of the answers, which hold for a day.
+        let now = test_now(&testdata_dir!())?;
+        assert_eq!(verify(&evidence, &nonce, &collateral, now)?, report);
+
+        // Another nonce, a report that was changed, and the manifests of another version.
+        let refused = verify(&evidence, &[8; NONCE_SIZE], &collateral, now);
+        assert_eq!(refused, Err(Error::Nonce));
+        let mut changed = evidence.clone();
+        changed.report[200] ^= 1;
+        let refused = verify(&changed, &nonce, &collateral, now);
+        assert_eq!(refused, Err(Error::ReportSignature));
+        let swapped = Collateral {
+            driver: collateral.vbios,
+            vbios: collateral.driver,
+            ..collateral
+        };
+        let refused = verify(&evidence, &nonce, &swapped, now);
+        assert!(matches!(refused, Err(Error::ManifestVersion { .. })));
+
+        // A manifest that says something else than NVIDIA signed.
+        let changed = String::from_utf8(driver.document.clone())?.replacen("True", "False", 1);
+        let changed = Collateral {
+            driver: changed.as_bytes(),
+            ..collateral
+        };
+        let refused = verify(&evidence, &nonce, &changed, now);
+        assert!(matches!(refused, Err(Error::ManifestSignature(_))));
+
+        // No answer for one of the certificates, and answers that no longer hold.
+        let fewer = Collateral {
+            statuses: &statuses[1..],
+            ..collateral
+        };
+        let refused = verify(&evidence, &nonce, &fewer, now);
+        assert!(matches!(refused, Err(Error::Revoked(_))));
+        let later = now + std::time::Duration::from_secs(30 * 24 * 3600);
+        let refused = verify(&evidence, &nonce, &collateral, later);
+        assert!(matches!(refused, Err(Error::Revoked(_))));
+        Ok(())
+    }
+
     #[test]
-    #[ignore = "not recorded yet: it needs a VM with a GPU"]
     fn the_evidence_of_a_gpu_is_taken() -> eyre::Result<()> {
         let mut nvml = new_test_nvml!();
         let nonce = [7; NONCE_SIZE];
@@ -454,12 +466,10 @@ nvml.nvmlShutdown()
         assert!(evidence
             .certificates
             .starts_with(b"-----BEGIN CERTIFICATE-----"));
-        assert_eq!(Evidence::from_json(&evidence.to_json())?, evidence);
         Ok(())
     }
 
     #[test]
-    #[ignore = "not recorded yet: it needs a VM with a GPU"]
     fn the_machine_and_its_gpus_are_described() -> eyre::Result<()> {
         let mut nvml = new_test_nvml!();
         assert!(!nvml.driver_version()?.is_empty());
@@ -484,13 +494,73 @@ nvml.nvmlShutdown()
     }
 
     #[test]
-    #[ignore = "not recorded yet: it needs a VM with a GPU"]
     fn an_error_of_the_library_is_an_error() -> eyre::Result<()> {
         let gpus = new_test_nvml!().gpu_count()?;
         assert!(matches!(
             new_test_nvml!().uuid(gpus),
             Err(Error::Nvml { .. })
         ));
+        Ok(())
+    }
+
+    /// `nvidia-smi`, NVIDIA's own tool, in the TEE: what it prints recorded in `dir`, or what
+    /// was recorded there.
+    struct NvidiaSmi {
+        dir: String,
+    }
+
+    impl NvidiaSmi {
+        fn run(&self, name: &str, arguments: &str) -> eyre::Result<String> {
+            let printed = test_command(&self.dir, name, format!("nvidia-smi {arguments}"))?;
+            Ok(String::from_utf8(printed)?)
+        }
+
+        /// Of the first GPU: the version of the driver, its UUID and that of its VBIOS.
+        fn gpu(&self) -> eyre::Result<[String; 3]> {
+            let fields = "driver_version,uuid,vbios_version";
+            let arguments = format!("--format=csv,noheader --query-gpu={fields}");
+            let printed = self.run("nvidia-smi-query", &arguments)?;
+            let gpu = printed.lines().next().unwrap_or_default().split(", ");
+            let gpu: Vec<String> = gpu.map(str::to_string).collect();
+            gpu.try_into()
+                .map_err(|gpu| eyre::eyre!("not three fields: {gpu:?}"))
+        }
+
+        /// Whether the GPUs run confidentially.
+        fn confidential(&self) -> eyre::Result<bool> {
+            let printed = self.run("nvidia-smi-conf-compute-f", "conf-compute -f")?;
+            Ok(printed.contains("CC status: ON"))
+        }
+
+        /// Whether the GPUs take work.
+        fn gpus_ready(&self) -> eyre::Result<bool> {
+            let printed = self.run("nvidia-smi-conf-compute-grs", "conf-compute -grs")?;
+            Ok(printed.contains("state: ready"))
+        }
+
+        /// All it says of the machine and of its GPUs.
+        fn everything(&self) -> eyre::Result<String> {
+            let confidential = self.run("nvidia-smi-conf-compute-q", "conf-compute -q")?;
+            Ok(self.run("nvidia-smi-q", "-q")? + &confidential)
+        }
+    }
+
+    #[test]
+    fn nvidias_own_tool_says_the_same() -> eyre::Result<()> {
+        let mut nvml = new_test_nvml!();
+        let nvidia_smi = NvidiaSmi {
+            dir: testdata_dir!(),
+        };
+        let ours = [
+            nvml.driver_version()?,
+            nvml.uuid(0)?,
+            nvml.vbios_version(0)?,
+        ];
+        assert_eq!(nvidia_smi.gpu()?, ours);
+        let confidential = nvml.confidential_settings()?.cc_feature != 0;
+        assert_eq!(nvidia_smi.confidential()?, confidential);
+        assert_eq!(nvidia_smi.gpus_ready()?, nvml.gpus_ready()?);
+        assert!(nvidia_smi.everything()?.contains(&ours[1]));
         Ok(())
     }
 
@@ -529,7 +599,5 @@ nvml.nvmlShutdown()
         assert_eq!(evidence.report, b"abc");
         assert_eq!(evidence.certificates, b"de");
         assert_eq!(nvml.uuid(0).unwrap(), "GPU-1");
-        assert_eq!(Evidence::from_json(&evidence.to_json()).unwrap(), evidence);
-        assert!(Evidence::from_json(&serde_json::json!({ "arch": "HOPPER" })).is_err());
     }
 }

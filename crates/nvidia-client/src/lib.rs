@@ -101,8 +101,16 @@ impl NvidiaClient {
         let request = OcspRequestBuilder::default()
             .with_request(asked.clone())
             .build();
-        let request = self.client.post(OCSP_URL).body(request.to_der()?);
-        let request = request.header("Content-Type", "application/ocsp-request");
+        // As a GET, the request is the end of the address, in base64.
+        let request: String = BASE64_STANDARD
+            .encode(request.to_der()?)
+            .bytes()
+            .map(|byte| match byte {
+                byte if byte.is_ascii_alphanumeric() => char::from(byte).to_string(),
+                byte => format!("%{byte:02X}"),
+            })
+            .collect();
+        let request = self.client.get(format!("{OCSP_URL}/{request}"));
         let response = request
             .send()
             .await?
