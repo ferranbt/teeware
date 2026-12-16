@@ -1,0 +1,24 @@
+[package]
+name = "teeware-nvidia-verifier"
+description = "Verification of the attestation evidence of an NVIDIA GPU against NVIDIA's certificates and reference manifests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[dependencies]
+base64 = "0.22.1"
+binrw = "0.15"
+der = { version = "0.7", features = ["pem"] }
+hex = "0.4"
+quick-xml = { version = "0.37", features = ["serialize"] }
+ring = "0.17"
+roxmltree = "0.21"
+serde = { version = "1.0", features = ["derive"] }
+serde_with = { version = "3", features = ["base64", "hex"] }
+thiserror.workspace = true
+ua-cryptography-xml-c14n = "0.1.6"
+x509-ocsp = "0.2.1"
+x509-parser = { version = "0.17.0", features = ["verify"] }

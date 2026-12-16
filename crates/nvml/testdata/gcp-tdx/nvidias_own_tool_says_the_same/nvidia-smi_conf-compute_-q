@@ -1,0 +1,10 @@
+
+==============NVSMI CONF-COMPUTE LOG==============
+
+    CC State                   : ON
+    Multi-GPU Mode             : None
+    CPU CC Capabilities        : INTEL TDX
+    GPU CC Capabilities        : CC Capable
+    TDISP Mode                 : Disabled
+    CC GPUs Ready State        : Ready
+

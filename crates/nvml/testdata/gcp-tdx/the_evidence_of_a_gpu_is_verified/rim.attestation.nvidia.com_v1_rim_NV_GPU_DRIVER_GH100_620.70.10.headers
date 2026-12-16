@@ -1,0 +1,10 @@
+date: Wed, 16 Dec 2026 19:54:15 GMT
+content-type: application/json
+transfer-encoding: chunked
+connection: keep-alive
+access-control-allow-headers: Content-Type, X-Amz-Date, Authorization, accesstoken, X-Api-Key, X-Amz-Security-Token, x-datadog-origin, x-datadog-parent-id, x-datadog-trace-id, x-datadog-sampling-priority, x-datadog-sampling-rate, x-datadog-tags, x-datadog-service, x-datadog-version, traceparent, tracestate
+access-control-allow-methods: GET, POST, PUT, DELETE, OPTIONS
+x-amzn-requestid: c9d469db-1156-4ab7-8342-0dd3f4e04817
+x-request-id: c9d469db-1156-4ab7-8342-0dd3f4e04817
+x-envoy-upstream-service-time: 3
+server: envoy

@@ -1,0 +1,15 @@
+[package]
+name = "gpu-attest"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+eyre.workspace = true
+rand = "0.8"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+teeware-nvidia-client = { path = "../../crates/nvidia-client" }
+teeware-nvidia-verifier = { path = "../../crates/nvidia-verifier" }
+teeware-nvml = { path = "../../crates/nvml" }
