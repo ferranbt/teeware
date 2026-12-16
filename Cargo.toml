@@ -12,6 +12,7 @@ members = [
     "crates/sev-snp",
     "crates/kds-client",
     "crates/nvidia-client",
+    "crates/nvml",
     "crates/tss-client",
     "crates/tss-client-gcp",
     "crates/tss-client-azure",

@@ -354,6 +354,14 @@ pub fn test_file_start(dir: &str, path: &str, size: usize) -> Result<Vec<u8>> {
     recorded(dir, path, format!("head -c {size} '{path}'"))
 }
 
+/// What `command` prints when run in the TEE, kept as `name` in `dir`.
+///
+/// With [`test_tee`] it is run there and what it prints is written. Without, that is read
+/// back.
+pub fn test_command(dir: &str, name: &str, command: String) -> Result<Vec<u8>> {
+    recorded(dir, name, command)
+}
+
 fn recorded(dir: &str, path: &str, command: String) -> Result<Vec<u8>> {
     let recorded = Path::new(dir).join(Path::new(path).file_name().unwrap_or_default());
     if let Some(host) = test_tee() {

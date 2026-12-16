@@ -1,0 +1,20 @@
+[package]
+name = "teeware-nvml"
+description = "Evidence of an NVIDIA GPU, taken through the driver's management library"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+exclude = ["testdata"]
+
+[dependencies]
+base64 = "0.22.1"
+libloading = "0.9"
+serde_json = "1.0"
+thiserror.workspace = true
+
+[dev-dependencies]
+eyre = "0.6"
+teeware-test-support.workspace = true
