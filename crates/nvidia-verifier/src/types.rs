@@ -7,9 +7,11 @@ use ring::{
     digest,
     signature::{UnparsedPublicKey, ECDSA_P384_SHA384_ASN1},
 };
+use roxmltree::Document;
 use serde::{Deserialize, Serialize};
 use serde_with::{base64::Base64, hex::Hex, serde_as, DisplayFromStr};
 use std::{collections::BTreeMap, io::Cursor, time::Duration};
+use ua_cryptography_xml_c14n::{canonicalize, Algorithm};
 use x509_ocsp::{BasicOcspResponse, CertStatus, OcspResponse, OcspResponseStatus, SingleResponse};
 use x509_parser::{
     pem::Pem,
@@ -232,23 +234,30 @@ impl Certificate {
     }
 }
 
+/// How NVIDIA signs a manifest (XML Signature): the names of what it is written by.
+const SIGNATURE: &str = "http://www.w3.org/2000/09/xmldsig#";
+const ENVELOPED: &str = "http://www.w3.org/2000/09/xmldsig#enveloped-signature";
+const CANONICAL: &str = "http://www.w3.org/2006/12/xml-c14n11";
+const ECDSA_SHA384: &str = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha384";
+const SHA384_DIGEST: &str = "http://www.w3.org/2001/04/xmldsig-more#sha384";
+
 /// A reference manifest of NVIDIA: what it says a driver or a VBIOS measures as.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
-    /// The version of what it is of, such as `620.70.10`.
-    pub version: String,
-    /// The measurements that are to be checked, by number: the values each may have.
-    pub measurements: BTreeMap<u32, Vec<Vec<u8>>>,
-    /// The certificates of who signed it, the signer's first.
-    pub certificates: Vec<Certificate>,
-    /// The manifest as NVIDIA signed it, XML. [`verify`] reads it again from this, and
-    /// relies on nothing else here.
-    pub document: Vec<u8>,
+    version: String,
+    measurements: BTreeMap<u32, Vec<Vec<u8>>>,
+    certificates: Vec<Certificate>,
+    /// What NVIDIA signed, which holds the hash of the rest, and its signature.
+    pub(crate) signed: Vec<u8>,
+    pub(crate) signature: Vec<u8>,
+    document: Vec<u8>,
 }
 
 impl Manifest {
-    /// Reads a manifest. Its signature is not checked here: [`verify`] does.
+    /// Reads a manifest, which is to be signed as NVIDIA does. Whose the signature is is not
+    /// checked here: [`crate::verify`] does.
     pub fn parse(document: &[u8]) -> Result<Self, Error> {
+        let not = |why: &str| Error::ManifestSignature(why.to_string());
         let text = std::str::from_utf8(document).map_err(|error| not_a_manifest(&error))?;
         let identity: SoftwareIdentity =
             quick_xml::de::from_str(text).map_err(|error| not_a_manifest(&error))?;
@@ -261,17 +270,66 @@ impl Manifest {
                 measurements.insert(resource.index, values);
             }
         }
-        let certificates = identity.signature.key.data.certificates;
-        let certificates: Result<Vec<_>, _> = certificates
-            .iter()
-            .map(|der| Certificate::parse(&der.0))
+        let signature = identity.signature;
+        let certificates = signature.key.data.certificates.iter();
+        let certificates: Result<Vec<_>, _> =
+            certificates.map(|der| Certificate::parse(&der.0)).collect();
+
+        // The signature is to be of the whole manifest but itself, in the one way NVIDIA signs.
+        let reference = &signature.signed.reference;
+        let transforms = reference.transforms.transforms.iter();
+        let transforms: Vec<_> = transforms
+            .map(|transform| &transform.algorithm[..])
             .collect();
+        if signature.signed.canonical.algorithm != CANONICAL
+            || signature.signed.signature.algorithm != ECDSA_SHA384
+            || reference.digest.algorithm != SHA384_DIGEST
+            || !reference.uri.is_empty()
+            || transforms != [ENVELOPED, CANONICAL]
+        {
+            return Err(not("it is not signed as NVIDIA does"));
+        }
+        // What is hashed and what is signed are as the canonical form of XML writes them: that
+        // of 1.1 is what 1.0 writes but for attributes of the `xml:` namespace of an element
+        // that is written without its parents, and the root has them all here.
+        let tree = Document::parse(text).map_err(|error| not_a_manifest(&error))?;
+        let node = |name| {
+            let mut nodes = tree.descendants();
+            nodes.find(|node| node.has_tag_name((SIGNATURE, name)))
+        };
+        let info = node("SignedInfo").ok_or_else(|| not("it has none"))?;
+        let whole = canonicalize(tree.root(), Algorithm::Inclusive, &[], node("Signature"));
+        if digest::digest(&digest::SHA384, &whole).as_ref() != reference.value.0 {
+            return Err(not("it is of another manifest"));
+        }
         Ok(Self {
             version: identity.meta.version,
             measurements,
             certificates: certificates?,
+            signed: canonicalize(info, Algorithm::Inclusive, &[], None),
+            signature: signature.value.0,
             document: document.to_vec(),
         })
+    }
+
+    /// The version of what it is of, such as `620.70.10`.
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    /// The measurements that are to be checked, by number: the values each may have.
+    pub fn measurements(&self) -> &BTreeMap<u32, Vec<Vec<u8>>> {
+        &self.measurements
+    }
+
+    /// The certificates of who signed it, the signer's first.
+    pub fn certificates(&self) -> &[Certificate] {
+        &self.certificates
+    }
+
+    /// As it was read, XML.
+    pub fn document(&self) -> &[u8] {
+        &self.document
     }
 }
 

@@ -24,6 +24,7 @@ members = [
     "crates/test-support",
     "crates/measure",
     "examples/gcp-attest",
+    "examples/gpu-attest",
 ]
 resolver = "2"
 

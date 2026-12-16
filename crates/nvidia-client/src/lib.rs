@@ -114,8 +114,8 @@ mod tests {
         let client = new_test_client!();
         let rim = client.get_rim(DRIVER).await?;
 
-        assert!(!rim.version.is_empty());
-        assert!(!rim.measurements.is_empty());
+        assert!(!rim.version().is_empty());
+        assert!(!rim.measurements().is_empty());
         Ok(())
     }
 
@@ -124,7 +124,7 @@ mod tests {
         let client = new_test_client!();
         // A manifest holds the certificates of who signed it: this is to have some of NVIDIA's.
         let rim = client.get_rim(DRIVER).await?;
-        let (signer, issuer) = (&rim.certificates[0], &rim.certificates[1]);
+        let (signer, issuer) = (&rim.certificates()[0], &rim.certificates()[1]);
 
         let answer = client.get_certificate_status(signer, issuer).await?;
         assert_eq!(answer.status, teeware_nvidia_verifier::Status::Good);

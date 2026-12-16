@@ -446,16 +446,8 @@ nvml.nvmlShutdown()
         assert!(matches!(refused, Err(Error::ManifestVersion { .. })));
 
         // A manifest that says something else than NVIDIA signed.
-        let changed = String::from_utf8(driver.document.clone())?.replacen("True", "False", 1);
-        let changed = Manifest {
-            document: changed.into_bytes(),
-            ..driver.clone()
-        };
-        let changed = Collateral {
-            driver: &changed,
-            ..collateral
-        };
-        let refused = verify(&evidence, &nonce, &changed, now);
+        let changed = String::from_utf8(driver.document().to_vec())?.replacen("True", "False", 1);
+        let refused = Manifest::parse(changed.as_bytes());
         assert!(matches!(refused, Err(Error::ManifestSignature(_))));
 
         // No answer for one of the certificates, and answers that no longer hold.

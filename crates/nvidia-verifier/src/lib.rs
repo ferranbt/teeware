@@ -29,20 +29,14 @@
 
 mod types;
 
-use ring::{
-    digest::{digest, SHA384},
-    signature::{UnparsedPublicKey, ECDSA_P384_SHA384_FIXED},
-};
-use roxmltree::{Document, Node};
+use ring::signature::{UnparsedPublicKey, ECDSA_P384_SHA384_FIXED};
 use std::{
     collections::BTreeMap,
     time::{SystemTime, UNIX_EPOCH},
 };
-use types::SoftwareIdentity;
 pub use types::{
     Certificate, CertificateStatus, Collateral, Evidence, Manifest, Report, Status, Written,
 };
-use ua_cryptography_xml_c14n::{canonicalize, Algorithm};
 use x509_parser::{der_parser::parse_der, prelude::*};
 
 /// NVIDIA's root of the certificates of its devices, as its own verifier ships it.
@@ -50,13 +44,6 @@ const DEVICE_ROOT: &[u8] = include_bytes!("fixtures/nvidia_device_identity_ca.de
 
 /// NVIDIA's root of the certificates it signs manifests with, as its own verifier ships it.
 const MANIFEST_ROOT: &[u8] = include_bytes!("fixtures/nvidia_corim_signing_root_ca.der");
-
-/// How NVIDIA signs a manifest (XML Signature): the names of what it is written by.
-const SIGNATURE: &str = "http://www.w3.org/2000/09/xmldsig#";
-const ENVELOPED: &str = "http://www.w3.org/2000/09/xmldsig#enveloped-signature";
-const CANONICAL: &str = "http://www.w3.org/2006/12/xml-c14n11";
-const ECDSA_SHA384: &str = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha384";
-const SHA384_DIGEST: &str = "http://www.w3.org/2001/04/xmldsig-more#sha384";
 
 /// The size of the nonce a report is asked with.
 pub const NONCE_SIZE: usize = 32;
@@ -111,7 +98,7 @@ pub fn certificates(
 ) -> Vec<[Certificate; 2]> {
     // The GPU's own is made by its firmware at each start: no one can say that it is revoked.
     let gpu = evidence.certificates.get(1..).unwrap_or_default();
-    let chains = [gpu, &driver.certificates, &vbios.certificates];
+    let chains = [gpu, driver.certificates(), vbios.certificates()];
     let pairs = chains.iter().flat_map(|chain| chain.windows(2));
     pairs
         .map(|pair| [pair[0].clone(), pair[1].clone()])
@@ -151,7 +138,7 @@ pub fn verify<'a>(
         return Err(Error::ManifestConflict(*index));
     }
     let mut wrong = Vec::new();
-    for (index, values) in driver.iter().chain(&vbios) {
+    for (index, values) in driver.iter().chain(vbios) {
         let measured = report.measurements.get(index);
         let checked = *index != 35 || report.video_decoder;
         if checked && !measured.is_some_and(|measured| values.contains(measured)) {
@@ -219,73 +206,29 @@ fn firmware(certificate: &Certificate) -> Result<Vec<u8>, Error> {
         .to_vec())
 }
 
-/// The part `name` of an XML Signature, in `of`.
-fn part<'a, 'input>(of: Node<'a, 'input>, name: &str) -> Option<Node<'a, 'input>> {
-    let mut parts = of.children();
-    parts.find(|part| part.has_tag_name((SIGNATURE, name)))
-}
-
-/// The measurements of `manifest`, read from its document: it is to be of `version`, and
-/// signed by NVIDIA, whole, with the key of the first of the certificates it holds, which
-/// are to lead to NVIDIA's root.
-fn signed(
-    manifest: &Manifest,
+/// The measurements of `manifest`: it is to be of `version`, and signed by NVIDIA with the
+/// key of the first of the certificates it holds, which are to lead to NVIDIA's root.
+fn signed<'a>(
+    manifest: &'a Manifest,
     version: &str,
     statuses: &[CertificateStatus],
     now: SystemTime,
-) -> Result<BTreeMap<u32, Vec<Vec<u8>>>, Error> {
+) -> Result<&'a BTreeMap<u32, Vec<Vec<u8>>>, Error> {
     let not = |why: &str| Error::ManifestSignature(why.to_string());
-    let text = std::str::from_utf8(&manifest.document).map_err(|error| not_a_manifest(&error))?;
-    let SoftwareIdentity { signature, .. } =
-        quick_xml::de::from_str(text).map_err(|error| not_a_manifest(&error))?;
-
-    // The signature is to be of the whole manifest but itself, in the one way NVIDIA signs.
-    let reference = &signature.signed.reference;
-    let transforms = reference.transforms.transforms.iter();
-    let transforms: Vec<_> = transforms
-        .map(|transform| &transform.algorithm[..])
-        .collect();
-    if signature.signed.canonical.algorithm != CANONICAL
-        || signature.signed.signature.algorithm != ECDSA_SHA384
-        || reference.digest.algorithm != SHA384_DIGEST
-        || !reference.uri.is_empty()
-        || transforms != [ENVELOPED, CANONICAL]
-    {
-        return Err(not("it is not signed as NVIDIA does"));
-    }
-
-    // What is hashed and what is signed are as the canonical form of XML writes them: that
-    // of 1.1 is what 1.0 writes but for attributes of the `xml:` namespace of an element
-    // that is written without its parents, and the root has them all here.
-    let document = Document::parse(text).map_err(|error| not_a_manifest(&error))?;
-    let node = part(document.root_element(), "Signature");
-    let info = node.and_then(|node| part(node, "SignedInfo"));
-    let info = info.ok_or_else(|| not("it has none"))?;
-    let whole = canonicalize(document.root(), Algorithm::Inclusive, &[], node);
-    if digest(&SHA384, &whole).as_ref() != reference.value.0 {
-        return Err(not("it is of another manifest"));
-    }
-    let certificates = signature.key.data.certificates;
-    let certificates: Result<Vec<_>, _> = certificates
-        .iter()
-        .map(|der| Certificate::parse(&der.0))
-        .collect();
-    let key = verify_chain(&certificates?, MANIFEST_ROOT, 0, statuses, now);
+    let key = verify_chain(manifest.certificates(), MANIFEST_ROOT, 0, statuses, now);
     let key = key.map_err(|error| match error {
         Error::Revoked(_) => error,
         other => not(&other.to_string()),
     })?;
-    let info = canonicalize(info, Algorithm::Inclusive, &[], None);
     UnparsedPublicKey::new(&ECDSA_P384_SHA384_FIXED, key)
-        .verify(&info, &signature.value.0)
+        .verify(&manifest.signed, &manifest.signature)
         .map_err(|_| not("the signature is not of the key"))?;
 
-    let manifest = Manifest::parse(&manifest.document)?;
-    if !manifest.version.eq_ignore_ascii_case(version) {
+    if !manifest.version().eq_ignore_ascii_case(version) {
         return Err(Error::ManifestVersion {
-            manifest: manifest.version,
+            manifest: manifest.version().to_string(),
             gpu: version.to_string(),
         });
     }
-    Ok(manifest.measurements)
+    Ok(manifest.measurements())
 }

@@ -591,6 +591,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a8d1add55171497b4705a648c6b583acafb01d58050a51727785f0b2c8e0a2b2"
 
 [[package]]
+name = "gpu-attest"
+version = "0.2.0"
+dependencies = [
+ "eyre",
+ "rand 0.8.5",
+ "teeware-nvidia-client",
+ "teeware-nvidia-verifier",
+ "teeware-nvml",
+ "tokio",
+]
+
+[[package]]
 name = "h2"
 version = "0.4.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
