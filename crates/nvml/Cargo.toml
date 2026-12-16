@@ -10,6 +10,7 @@ repository.workspace = true
 exclude = ["testdata"]
 
 [dependencies]
+binrw = "0.15"
 libloading = "0.9"
 teeware-nvidia-verifier.workspace = true
 thiserror.workspace = true

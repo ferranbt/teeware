@@ -13,7 +13,7 @@ async fn main() -> eyre::Result<()> {
     let client = NvidiaClient::default();
     let report = &evidence.report;
     let driver = client
-        .get_rim(&report.driver_manifest(&evidence.arch)?)
+        .get_rim(&report.driver_manifest(evidence.arch)?)
         .await?;
     let vbios = client.get_rim(&report.vbios_manifest()).await?;
 

@@ -2130,6 +2130,7 @@ dependencies = [
 name = "teeware-nvml"
 version = "0.2.0"
 dependencies = [
+ "binrw",
  "eyre",
  "libloading",
  "serde_json",

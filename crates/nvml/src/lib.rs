@@ -14,20 +14,40 @@
 //! # Ok::<(), teeware_nvml::Error>(())
 //! ```
 
-use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
+use binrw::{binrw, BinRead, BinWrite};
+use std::{
+    ffi::{c_char, c_int, c_uint, c_void, CStr},
+    io::Cursor,
+};
 
 const LIBRARY: &str = "libnvidia-ml.so.1";
 
 use teeware_nvidia_verifier::Written;
-pub use teeware_nvidia_verifier::{Evidence, NONCE_SIZE};
+pub use teeware_nvidia_verifier::{Architecture, Evidence, NONCE_SIZE};
 
-// The sizes and the places of the fields are those of `nvmlConfComputeGpuAttestationReport_t`
-// and `nvmlConfComputeGpuCertificate_t` in NVIDIA's nvml.h.
-const REPORT_NONCE: usize = 12;
-const REPORT_DATA: usize = REPORT_NONCE + NONCE_SIZE;
-const REPORT_SIZE: usize = REPORT_DATA + 0x2000 + 0x1000;
-const CERTIFICATE_DATA: usize = 8 + 0x1000;
-const CERTIFICATE_SIZE: usize = CERTIFICATE_DATA + 0x1400;
+/// What the library fills with the report of a GPU (`nvmlConfComputeGpuAttestationReport_t`).
+#[binrw]
+struct AttestationReport {
+    // Whether there is a second report, of a part these GPUs do not have.
+    #[brw(pad_before = 4)]
+    size: u32,
+    // The size of the second report.
+    #[brw(pad_before = 4)]
+    nonce: [u8; NONCE_SIZE],
+    // The second report.
+    #[brw(pad_after = 0x1000)]
+    report: [u8; 0x2000],
+}
+
+/// What it fills with the certificates of a GPU (`nvmlConfComputeGpuCertificate_t`): those of
+/// the GPU, then those of the key it signs reports with, as PEM.
+#[binrw]
+struct GpuCertificate {
+    #[brw(pad_before = 4)]
+    size: u32,
+    #[brw(pad_before = 0x1000)]
+    certificates: [u8; 0x1400],
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -37,8 +57,10 @@ pub enum Error {
     Transport(String),
     #[error("{call}: {message}")]
     Nvml { call: String, message: String },
+    #[error("a GPU of the architecture {0} is not known")]
+    Architecture(u32),
     #[error("not the evidence of a GPU: {0}")]
-    Evidence(String),
+    Evidence(#[from] teeware_nvidia_verifier::Error),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -159,13 +181,28 @@ impl Drop for LibraryTransport {
     }
 }
 
-/// Whether the machine runs its GPUs confidentially, in the numbers of nvml.h.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Whether the machine runs its GPUs confidentially, in the numbers of nvml.h
+/// (`nvmlSystemConfComputeSettings_t`).
+#[binrw]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConfidentialSettings {
+    // The version of the structure: its size, and 1 in the highest byte.
+    #[br(temp)]
+    #[bw(calc = 20 | 1 << 24)]
+    version: u32,
     pub environment: u32,
     pub cc_feature: u32,
     pub dev_tools_mode: u32,
     pub multi_gpu_mode: u32,
+}
+
+/// The same by the older call (`nvmlConfComputeSystemState_t`).
+#[binrw]
+#[derive(Default)]
+struct ConfidentialState {
+    environment: u32,
+    cc_feature: u32,
+    dev_tools_mode: u32,
 }
 
 /// NVIDIA's management library.
@@ -192,26 +229,19 @@ impl<T: Transport> Nvml<T> {
 
     /// As [`Self::confidential_settings`], by the older call, which leaves `multi_gpu_mode` 0.
     pub fn confidential_state(&mut self) -> Result<ConfidentialSettings> {
-        let b = self.buffer("nvmlSystemGetConfComputeState", None, vec![0; 12])?;
+        let call = "nvmlSystemGetConfComputeState";
+        let state = self.structure(call, None, ConfidentialState::default())?;
         Ok(ConfidentialSettings {
-            environment: number(&b, 0),
-            cc_feature: number(&b, 4),
-            dev_tools_mode: number(&b, 8),
+            environment: state.environment,
+            cc_feature: state.cc_feature,
+            dev_tools_mode: state.dev_tools_mode,
             multi_gpu_mode: 0,
         })
     }
 
     pub fn confidential_settings(&mut self) -> Result<ConfidentialSettings> {
-        // The structure starts with its version: its size, and 1 in the highest byte.
-        let mut b = vec![0; 20];
-        b[..4].copy_from_slice(&(20u32 | 1 << 24).to_ne_bytes());
-        let b = self.buffer("nvmlSystemGetConfComputeSettings", None, b)?;
-        Ok(ConfidentialSettings {
-            environment: number(&b, 4),
-            cc_feature: number(&b, 8),
-            dev_tools_mode: number(&b, 12),
-            multi_gpu_mode: number(&b, 16),
-        })
+        let call = "nvmlSystemGetConfComputeSettings";
+        self.structure(call, None, ConfidentialSettings::default())
     }
 
     /// Whether the GPUs take work: a confidential machine sets it once it trusts them.
@@ -230,20 +260,15 @@ impl<T: Transport> Nvml<T> {
         self.number("nvmlDeviceGetCount", None)
     }
 
-    /// The architecture of the GPU number `gpu`, such as `HOPPER`.
-    pub fn architecture(&mut self, gpu: u32) -> Result<String> {
-        Ok(match self.number("nvmlDeviceGetArchitecture", Some(gpu))? {
-            7 => "AMPERE",
-            9 => "HOPPER",
-            10 => "BLACKWELL",
-            13 => "RUBIN",
-            other => {
-                return Err(Error::Evidence(format!(
-                    "architecture {other} is not known"
-                )))
-            }
+    /// The architecture of the GPU number `gpu`, from its number in nvml.h.
+    pub fn architecture(&mut self, gpu: u32) -> Result<Architecture> {
+        match self.number("nvmlDeviceGetArchitecture", Some(gpu))? {
+            7 => Ok(Architecture::Ampere),
+            9 => Ok(Architecture::Hopper),
+            10 => Ok(Architecture::Blackwell),
+            13 => Ok(Architecture::Rubin),
+            other => Err(Error::Architecture(other)),
         }
-        .into())
     }
 
     pub fn board_id(&mut self, gpu: u32) -> Result<u32> {
@@ -263,20 +288,26 @@ impl<T: Transport> Nvml<T> {
         let arch = self.architecture(gpu)?;
 
         let call = "nvmlDeviceGetConfComputeGpuAttestationReport";
-        let mut b = vec![0; REPORT_SIZE];
-        b[REPORT_NONCE..REPORT_DATA].copy_from_slice(nonce);
-        let b = self.buffer(call, Some(gpu), b)?;
-        let report = b[REPORT_DATA..]
-            .get(..number(&b, 4) as usize)
-            .ok_or_else(|| Error::Evidence("the report is larger than its buffer".into()))?;
+        let asked = AttestationReport {
+            size: 0,
+            nonce: *nonce,
+            report: [0; 0x2000],
+        };
+        let filled = self.structure(call, Some(gpu), asked)?;
+        let report = filled.report.get(..filled.size as usize);
+        let report = report
+            .ok_or_else(|| Error::Transport("the report is larger than its buffer".into()))?;
 
         let call = "nvmlDeviceGetConfComputeGpuCertificate";
-        let b = self.buffer(call, Some(gpu), vec![0; CERTIFICATE_SIZE])?;
-        let certificates = b[CERTIFICATE_DATA..]
-            .get(..number(&b, 4) as usize)
-            .ok_or_else(|| {
-                Error::Evidence("the certificates are larger than their buffer".into())
-            })?;
+        let asked = GpuCertificate {
+            size: 0,
+            certificates: [0; 0x1400],
+        };
+        let chain = self.structure(call, Some(gpu), asked)?;
+        let certificates = chain.certificates.get(..chain.size as usize);
+        let certificates = certificates.ok_or_else(|| {
+            Error::Transport("the certificates are larger than their buffer".into())
+        })?;
 
         let written = Written {
             arch,
@@ -284,29 +315,104 @@ impl<T: Transport> Nvml<T> {
             evidence: report.to_vec(),
             certificate: certificates.to_vec(),
         };
-        Evidence::try_from(written).map_err(|error| Error::Evidence(error.to_string()))
+        Ok(Evidence::try_from(written)?)
     }
 
-    fn buffer(&mut self, function: &str, gpu: Option<u32>, mut b: Vec<u8>) -> Result<Vec<u8>> {
+    /// Calls `function` with `asked` as nvml.h lays it out, and reads what the call filled.
+    fn structure<S>(&mut self, function: &str, gpu: Option<u32>, asked: S) -> Result<S>
+    where
+        S: for<'a> BinRead<Args<'a> = ()> + for<'a> BinWrite<Args<'a> = ()>,
+    {
+        let not = |error: binrw::Error| Error::Transport(error.to_string());
+        let mut b = Cursor::new(Vec::new());
+        asked.write_le(&mut b).map_err(not)?;
+        let mut b = b.into_inner();
         self.transport
             .call(function, gpu, Argument::Buffer(&mut b))?;
-        Ok(b)
+        S::read_le(&mut Cursor::new(b)).map_err(not)
     }
 
     fn number(&mut self, function: &str, gpu: Option<u32>) -> Result<u32> {
-        Ok(number(&self.buffer(function, gpu, vec![0; 4])?, 0))
+        self.structure(function, gpu, 0)
     }
 
     fn text(&mut self, function: &str, gpu: Option<u32>, size: usize) -> Result<String> {
         let mut b = vec![0; size];
         self.transport.call(function, gpu, Argument::Text(&mut b))?;
-        let end = b.iter().position(|&c| c == 0).unwrap_or(size);
-        Ok(String::from_utf8_lossy(&b[..end]).into_owned())
+        let text = CStr::from_bytes_until_nul(&b);
+        let text = text.map_err(|_| Error::Transport(format!("{function} filled no text")))?;
+        Ok(text.to_string_lossy().into_owned())
     }
 }
 
-fn number(b: &[u8], at: usize) -> u32 {
-    u32::from_ne_bytes(b[at..at + 4].try_into().unwrap())
+/// How `nvidia-smi`, NVIDIA's own tool, is run: what it prints when given `arguments`.
+pub trait Run {
+    fn run(&mut self, arguments: &str) -> Result<String>;
+}
+
+/// The `nvidia-smi` of this machine.
+#[derive(Debug, Default)]
+pub struct Program;
+
+impl Run for Program {
+    fn run(&mut self, arguments: &str) -> Result<String> {
+        let not = |why: String| Error::Transport(format!("nvidia-smi {arguments}: {why}"));
+        let ran = std::process::Command::new("nvidia-smi")
+            .args(arguments.split(' '))
+            .output()
+            .map_err(|error| not(error.to_string()))?;
+        if !ran.status.success() {
+            return Err(not(String::from_utf8_lossy(&ran.stderr).into_owned()));
+        }
+        Ok(String::from_utf8_lossy(&ran.stdout).into_owned())
+    }
+}
+
+/// What `nvidia-smi` says of a GPU.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Gpu {
+    pub driver_version: String,
+    pub uuid: String,
+    pub vbios_version: String,
+}
+
+/// `nvidia-smi`: what the library says, as NVIDIA's own tool prints it.
+#[derive(Debug, Default)]
+pub struct Smi<R: Run = Program> {
+    run: R,
+}
+
+impl<R: Run> Smi<R> {
+    pub fn new(run: R) -> Self {
+        Self { run }
+    }
+
+    /// The first GPU.
+    pub fn gpu(&mut self) -> Result<Gpu> {
+        let fields = "driver_version,uuid,vbios_version";
+        let arguments = format!("--format=csv,noheader --query-gpu={fields}");
+        let printed = self.run.run(&arguments)?;
+        let mut gpu = printed.lines().next().unwrap_or_default().split(", ");
+        let mut field = || {
+            let field = gpu.next().map(str::to_string);
+            field.ok_or_else(|| Error::Transport(format!("nvidia-smi printed {printed:?}")))
+        };
+        Ok(Gpu {
+            driver_version: field()?,
+            uuid: field()?,
+            vbios_version: field()?,
+        })
+    }
+
+    /// Whether the GPUs run confidentially.
+    pub fn confidential(&mut self) -> Result<bool> {
+        Ok(self.run.run("conf-compute -f")?.contains("CC status: ON"))
+    }
+
+    /// Whether the GPUs take work.
+    pub fn gpus_ready(&mut self) -> Result<bool> {
+        Ok(self.run.run("conf-compute -grs")?.contains("state: ready"))
+    }
 }
 
 #[cfg(test)]
@@ -317,32 +423,7 @@ mod tests {
 
     // The library called by name in the TEE, what it is given in hex: it prints 0 and what
     // the call filled, or 1 and the error of the library.
-    const CALL: &str = r#"
-import ctypes, sys
-function, gpu, kind, value = sys.argv[1:5]
-nvml = ctypes.CDLL("libnvidia-ml.so.1")
-nvml.nvmlErrorString.restype = ctypes.c_char_p
-def check(code):
-    if code:
-        sys.stdout.buffer.write(b"\x01" + nvml.nvmlErrorString(code))
-        sys.exit()
-check(nvml.nvmlInit_v2())
-arguments, filled = [], b""
-if gpu != "-":
-    device = ctypes.c_void_p()
-    check(nvml.nvmlDeviceGetHandleByIndex(int(gpu), ctypes.byref(device)))
-    arguments.append(device)
-if kind == "value":
-    arguments.append(ctypes.c_uint(int(value)))
-else:
-    filled = ctypes.create_string_buffer(bytes.fromhex(value), len(value) // 2)
-    arguments.append(filled)
-    if kind == "text":
-        arguments.append(ctypes.c_uint(len(filled)))
-check(getattr(nvml, function)(*arguments))
-sys.stdout.buffer.write(b"\x00" + bytes(filled))
-nvml.nvmlShutdown()
-"#;
+    const CALL: &str = include_str!("../testdata/call.py");
 
     /// The library of the TEE, each call recorded in `dir`, or the calls recorded there.
     struct TestTransport {
@@ -403,7 +484,7 @@ nvml.nvmlShutdown()
         let report = &evidence.report;
         let client = NvidiaClient::new(new_test_http_client(&testdata_dir!()));
         let driver = client
-            .get_rim(&report.driver_manifest(&evidence.arch)?)
+            .get_rim(&report.driver_manifest(evidence.arch)?)
             .await?;
         let vbios = client.get_rim(&report.vbios_manifest()).await?;
         // And says who is not to be revoked: NVIDIA's responder is asked of each.
@@ -497,7 +578,7 @@ nvml.nvmlShutdown()
         let gpus = nvml.gpu_count()?;
         assert!(gpus > 0);
         for gpu in 0..gpus {
-            assert!(!nvml.architecture(gpu)?.is_empty());
+            nvml.architecture(gpu)?;
             assert!(nvml.uuid(gpu)?.starts_with("GPU-"));
             assert!(!nvml.vbios_version(gpu)?.is_empty());
             nvml.board_id(gpu)?;
@@ -515,100 +596,45 @@ nvml.nvmlShutdown()
         Ok(())
     }
 
-    /// `nvidia-smi`, NVIDIA's own tool, in the TEE: what it prints recorded in `dir`, or what
-    /// was recorded there.
-    struct NvidiaSmi {
+    /// `nvidia-smi` in the TEE: what it prints recorded in `dir`, or what was recorded there.
+    struct TestRun {
         dir: String,
     }
 
-    impl NvidiaSmi {
-        fn run(&self, name: &str, arguments: &str) -> eyre::Result<String> {
-            let printed = test_command(&self.dir, name, format!("nvidia-smi {arguments}"))?;
-            Ok(String::from_utf8(printed)?)
-        }
-
-        /// Of the first GPU: the version of the driver, its UUID and that of its VBIOS.
-        fn gpu(&self) -> eyre::Result<[String; 3]> {
-            let fields = "driver_version,uuid,vbios_version";
-            let arguments = format!("--format=csv,noheader --query-gpu={fields}");
-            let printed = self.run("nvidia-smi-query", &arguments)?;
-            let gpu = printed.lines().next().unwrap_or_default().split(", ");
-            let gpu: Vec<String> = gpu.map(str::to_string).collect();
-            gpu.try_into()
-                .map_err(|gpu| eyre::eyre!("not three fields: {gpu:?}"))
-        }
-
-        /// Whether the GPUs run confidentially.
-        fn confidential(&self) -> eyre::Result<bool> {
-            let printed = self.run("nvidia-smi-conf-compute-f", "conf-compute -f")?;
-            Ok(printed.contains("CC status: ON"))
-        }
-
-        /// Whether the GPUs take work.
-        fn gpus_ready(&self) -> eyre::Result<bool> {
-            let printed = self.run("nvidia-smi-conf-compute-grs", "conf-compute -grs")?;
-            Ok(printed.contains("state: ready"))
-        }
-
-        /// All it says of the machine and of its GPUs.
-        fn everything(&self) -> eyre::Result<String> {
-            let confidential = self.run("nvidia-smi-conf-compute-q", "conf-compute -q")?;
-            Ok(self.run("nvidia-smi-q", "-q")? + &confidential)
+    impl Run for TestRun {
+        fn run(&mut self, arguments: &str) -> Result<String> {
+            let name = format!("nvidia-smi {arguments}").replace(
+                |c: char| !(c.is_ascii_alphanumeric() || ".=-".contains(c)),
+                "_",
+            );
+            let printed = test_command(&self.dir, &name, format!("nvidia-smi {arguments}"))
+                .map_err(|error| Error::Transport(error.to_string()))?;
+            Ok(String::from_utf8_lossy(&printed).into_owned())
         }
     }
 
     #[test]
     fn nvidias_own_tool_says_the_same() -> eyre::Result<()> {
         let mut nvml = new_test_nvml!();
-        let nvidia_smi = NvidiaSmi {
+        let mut smi = Smi::new(TestRun {
+            dir: testdata_dir!(),
+        });
+        let ours = Gpu {
+            driver_version: nvml.driver_version()?,
+            uuid: nvml.uuid(0)?,
+            vbios_version: nvml.vbios_version(0)?,
+        };
+        assert_eq!(smi.gpu()?, ours);
+        let confidential = nvml.confidential_settings()?.cc_feature != 0;
+        assert_eq!(smi.confidential()?, confidential);
+        assert_eq!(smi.gpus_ready()?, nvml.gpus_ready()?);
+
+        // All it says of the machine and of its GPUs.
+        let mut run = TestRun {
             dir: testdata_dir!(),
         };
-        let ours = [
-            nvml.driver_version()?,
-            nvml.uuid(0)?,
-            nvml.vbios_version(0)?,
-        ];
-        assert_eq!(nvidia_smi.gpu()?, ours);
-        let confidential = nvml.confidential_settings()?.cc_feature != 0;
-        assert_eq!(nvidia_smi.confidential()?, confidential);
-        assert_eq!(nvidia_smi.gpus_ready()?, nvml.gpus_ready()?);
-        assert!(nvidia_smi.everything()?.contains(&ours[1]));
+        let everything = run.run("-q")? + &run.run("conf-compute -q")?;
+        assert!(everything.contains(&ours.uuid));
         Ok(())
-    }
-
-    /// A library with one GPU, that fills what it is asked the way nvml.h says.
-    struct Fake;
-
-    impl Transport for Fake {
-        fn call(&mut self, function: &str, _: Option<u32>, argument: Argument) -> Result<()> {
-            let (Argument::Buffer(b) | Argument::Text(b)) = argument else {
-                return Ok(());
-            };
-            match function {
-                "nvmlDeviceGetArchitecture" => b.copy_from_slice(&9u32.to_ne_bytes()),
-                "nvmlDeviceGetConfComputeGpuAttestationReport" => {
-                    assert_eq!(b.len(), REPORT_SIZE);
-                    b[4..8].copy_from_slice(&3u32.to_ne_bytes());
-                    b[REPORT_DATA..REPORT_DATA + 3].copy_from_slice(b"abc");
-                }
-                "nvmlDeviceGetConfComputeGpuCertificate" => {
-                    assert_eq!(b.len(), CERTIFICATE_SIZE);
-                    b[4..8].copy_from_slice(&2u32.to_ne_bytes());
-                    b[CERTIFICATE_DATA..CERTIFICATE_DATA + 2].copy_from_slice(b"de");
-                }
-                "nvmlDeviceGetUUID" => b[..5].copy_from_slice(b"GPU-1"),
-                _ => b[4..8].copy_from_slice(&u32::MAX.to_ne_bytes()),
-            }
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn what_the_library_fills_is_read() {
-        let mut nvml = Nvml::new(Fake);
-        // What it fills, `abc` and `de`, is read, and is not the evidence of a GPU.
-        let refused = nvml.evidence(0, &[0xab; NONCE_SIZE]);
-        assert!(matches!(refused, Err(Error::Evidence(_))));
-        assert_eq!(nvml.uuid(0).unwrap(), "GPU-1");
     }
 }

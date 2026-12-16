@@ -20,12 +20,21 @@ use x509_parser::{
 
 use crate::{not_a_manifest, Error, NONCE_SIZE};
 
+/// The architecture of a GPU, written as NVIDIA's tools do: `HOPPER`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum Architecture {
+    Ampere,
+    Hopper,
+    Blackwell,
+    Rubin,
+}
+
 /// What a GPU gives to prove what it is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "Written", into = "Written")]
 pub struct Evidence {
-    /// The GPU's architecture, such as `HOPPER`.
-    pub arch: String,
+    pub arch: Architecture,
     /// The nonce the report was asked with.
     pub nonce: [u8; NONCE_SIZE],
     /// The report the GPU signed.
@@ -39,7 +48,7 @@ pub struct Evidence {
 #[serde_as]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Written {
-    pub arch: String,
+    pub arch: Architecture,
     #[serde_as(as = "Hex")]
     pub nonce: [u8; NONCE_SIZE],
     /// The report.
@@ -524,12 +533,11 @@ impl Report {
         [&self.signed[..], &self.signature].concat()
     }
 
-    /// The name of the manifest of its driver, for a GPU of the architecture `arch`, as
-    /// [`crate::Evidence::arch`] has it.
-    pub fn driver_manifest(&self, arch: &str) -> Result<String, Error> {
+    /// The name of the manifest of its driver, for a GPU of the architecture `arch`.
+    pub fn driver_manifest(&self, arch: Architecture) -> Result<String, Error> {
         match arch {
-            "HOPPER" => Ok(format!("NV_GPU_DRIVER_GH100_{}", self.driver_version)),
-            other => Err(Error::Architecture(other.to_string())),
+            Architecture::Hopper => Ok(format!("NV_GPU_DRIVER_GH100_{}", self.driver_version)),
+            other => Err(Error::Architecture(other)),
         }
     }
 

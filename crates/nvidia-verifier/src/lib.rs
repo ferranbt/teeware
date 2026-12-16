@@ -35,7 +35,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 pub use types::{
-    Certificate, CertificateStatus, Collateral, Evidence, Manifest, Report, Status, Written,
+    Architecture, Certificate, CertificateStatus, Collateral, Evidence, Manifest, Report, Status,
+    Written,
 };
 use x509_parser::{der_parser::parse_der, prelude::*};
 
@@ -75,8 +76,8 @@ pub enum Error {
     ReportSignature,
     #[error("the report is the answer to another nonce")]
     Nonce,
-    #[error("a GPU of the architecture {0} is not known")]
-    Architecture(String),
+    #[error("a GPU of the architecture {0:?} is not known")]
+    Architecture(Architecture),
     #[error("not a reference manifest: {0}")]
     NotAManifest(String),
     #[error("the manifest is not signed by NVIDIA: {0}")]
@@ -130,7 +131,7 @@ pub fn verify<'a>(
         return Err(Error::Firmware);
     }
     // Only what leads to the manifests is taken from the evidence unsigned.
-    report.driver_manifest(&evidence.arch)?;
+    report.driver_manifest(evidence.arch)?;
 
     let driver = signed(collateral.driver, &report.driver_version, statuses, now)?;
     let vbios = signed(collateral.vbios, &report.vbios_version, statuses, now)?;
