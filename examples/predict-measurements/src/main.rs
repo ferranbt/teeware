@@ -2,15 +2,32 @@
 
 use std::io::Read;
 
-use teeware_measure::{algorithms, azure_sev_snp, azure_tdx, gcp_sev_snp, gcp_tdx, uki, Register};
+use teeware_measure::{diff, measurements, predict, Boot, EventLog, Platform, Stub, PHASES};
 
 const USAGE: &str = "usage: predict-measurements <gcp-tdx|gcp-sev-snp|azure-tdx|azure-sev-snp> \
-                     <unified kernel image> <disk> [shim]";
+                     <unified kernel image> <disk> [shim] [--tpm-log <file>] [--ccel <file>]";
 
 fn main() -> eyre::Result<()> {
-    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let mut arguments: Vec<String> = std::env::args().skip(1).collect();
+    // The logs of a machine that booted it, to say where they depart from what is predicted.
+    let mut log = |flag| -> eyre::Result<Option<EventLog>> {
+        let Some(at) = arguments.iter().position(|argument| argument == flag) else {
+            return Ok(None);
+        };
+        let file: Vec<String> = arguments.drain(at..(at + 2).min(arguments.len())).collect();
+        let file = std::fs::read(file.get(1).ok_or_else(|| eyre::eyre!(USAGE))?)?;
+        Ok(Some(EventLog::parse(&file)?))
+    };
+    let (tpm_log, ccel) = (log("--tpm-log")?, log("--ccel")?);
     let [platform, image, disk, shim @ ..] = &arguments[..] else {
         eyre::bail!(USAGE);
+    };
+    let platform = match platform.as_str() {
+        "gcp-tdx" => Platform::GcpTdx,
+        "gcp-sev-snp" => Platform::GcpSevSnp,
+        "azure-tdx" => Platform::AzureTdx,
+        "azure-sev-snp" => Platform::AzureSevSnp,
+        _ => return Err(eyre::eyre!(USAGE)),
     };
     let image = std::fs::read(image)?;
     // Of the disk, its partition table only: its first 34 sectors.
@@ -18,43 +35,33 @@ fn main() -> eyre::Result<()> {
     std::fs::File::open(disk)?
         .take(34 * 512)
         .read_to_end(&mut table)?;
-    // Azure starts shim, which starts the image.
-    let shim = || match shim {
-        [shim] => Ok(std::fs::read(shim)?),
-        _ => Err(eyre::eyre!("on Azure, shim is needed: {USAGE}")),
-    };
+    let shim = shim.first().map(std::fs::read).transpose()?;
 
-    // What the firmware extends: where differs by cloud and by TEE.
-    let firmware = match platform.as_str() {
-        "gcp-tdx" => [
-            ("PCR 2", gcp_tdx::pcr2(&table, &image)?),
-            ("RTMR 1", gcp_tdx::rtmr1(&table, &image)?),
-        ],
-        "gcp-sev-snp" => [
-            ("PCR 4", gcp_sev_snp::pcr4(&image)?),
-            ("PCR 5", gcp_sev_snp::pcr5(&table)?),
-        ],
-        "azure-tdx" => [
-            ("PCR 4", azure_tdx::pcr4(&shim()?, &image)?),
-            ("PCR 5", azure_tdx::pcr5(&table)?),
-        ],
-        "azure-sev-snp" => [
-            ("PCR 4", azure_sev_snp::pcr4(&shim()?, &image)?),
-            ("PCR 5", azure_sev_snp::pcr5(&table)?),
-        ],
-        _ => return Err(eyre::eyre!(USAGE)),
+    let boot = Boot {
+        loader: shim.as_deref(),
+        image: &image,
+        // Taken to be of a recent systemd.
+        stub: Stub::V259,
+        disk: &table,
+        phases: &PHASES,
+        secure_boot: None,
     };
-    for (register, value) in firmware {
-        println!("{register}: {}", hex(&value));
+    let predicted = measurements(platform, &boot)?;
+    for (pcr, value) in predicted.pcrs {
+        println!("PCR {pcr}: {}", hex(&value));
     }
-
-    // What the image extends of itself, the same everywhere: its sections, as it starts.
-    // systemd extends more as the boot goes on.
-    let mut pcr11 = Register::new(algorithms::SHA256);
-    for section in uki(&image)? {
-        pcr11.measure(&section);
+    for (rtmr, value) in predicted.rtmrs {
+        println!("RTMR {rtmr}: {}", hex(&value));
     }
-    println!("PCR 11, as the kernel starts: {}", hex(pcr11.value()));
+    let logs = predict(platform, &boot)?;
+    let tpm = tpm_log.iter().flat_map(|log| diff(&logs.tpm, log));
+    let trust_domain = ccel.iter().flat_map(|log| diff(&logs.trust_domain, log));
+    for (log, difference) in tpm
+        .map(|d| ("vTPM", d))
+        .chain(trust_domain.map(|d| ("CCEL", d)))
+    {
+        println!("{log}: {difference}");
+    }
     Ok(())
 }
 

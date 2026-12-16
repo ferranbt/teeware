@@ -1,0 +1,1 @@
+root=PARTUUID=8b34a0c9-5b26-4f29-93c0-31c587f1132a ro console=ttyS0,115200 panic=-1
