@@ -23,5 +23,3 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring"]
 
 [dev-dependencies]
 rcgen = "0.13"
-teeware-dcap.workspace = true
-teeware-sev-snp = { path = "../sev-snp" }

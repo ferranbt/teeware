@@ -2262,8 +2262,6 @@ dependencies = [
  "rcgen",
  "rustls",
  "teeware-attested-tls",
- "teeware-dcap",
- "teeware-sev-snp",
  "tokio",
  "tokio-rustls",
 ]

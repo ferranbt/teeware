@@ -8,7 +8,7 @@
 //! ```no_run
 //! # async fn example() -> Result<(), teeware_attested_tls::Error> {
 //! use std::time::Duration;
-//! use teeware_attested_tls::{AttestedCertificate, AttestedVerifier, KernelReport, Verified};
+//! use teeware_attested_tls::{AttestedCertificate, AttestedVerifier, KernelReport, Policy};
 //!
 //! // In the TEE.
 //! let hour = Duration::from_secs(3600);
@@ -16,14 +16,16 @@
 //! let server = certificate.server_config()?;
 //!
 //! // The client: which TEEs it talks to is its own to say.
-//! let client = AttestedVerifier::new(|verified: &Verified| match verified {
-//!     Verified::Tdx { report, .. } => report.mr_td == [0; 48],
-//!     _ => false,
+//! let client = AttestedVerifier::new(Policy {
+//!     mr_td: Some([0; 48]),
+//!     ..Policy::default()
 //! })
 //! .client_config()?;
 //! # Ok(())
 //! # }
 //! ```
+
+mod types;
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -34,31 +36,43 @@ use rustls::crypto::{verify_tls13_signature, CryptoProvider};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::server::ParsedCertificate;
 use rustls::{ClientConfig, DigitallySignedStruct, ServerConfig, SignatureScheme};
-use serde::{Deserialize, Serialize};
-use teeware_dcap::{Collateral, Quote, TcbStatus};
+use teeware_dcap::Quote;
 use teeware_pcs_client::PCSClient;
-use teeware_tsm_configfs::{Fs, LocalFs, TsmClient};
-use x509_parser::prelude::{FromDer, X509Certificate};
+use teeware_tsm_configfs::{Fs, LocalFs, TsmClient, TsmError};
 
 pub use rcgen::KeyPair;
+pub use types::{Certificate, Evidence, Policy, Verified, Written};
 
 // shortcut: an arc of 2.25, where anyone may take one, and not of a registered
 // organisation; change it if teeware gets a number of its own.
 const EVIDENCE_OID: &[u64] = &[2, 25, 4903712660318845171];
-const EVIDENCE_OID_TEXT: &str = "2.25.4903712660318845171";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("the certificate cannot be made: {0}")]
-    Issue(String),
+    Issue(#[from] rcgen::Error),
+    #[error("the dates of the certificate cannot be written: {0}")]
+    Dates(#[from] time::error::ComponentRange),
     #[error("the TEE gives no evidence: {0}")]
-    Attester(String),
-    #[error("not the certificate of a TEE: {0}")]
-    Certificate(String),
+    Kernel(#[from] TsmError),
+    #[error("Intel's collateral cannot be fetched: {0}")]
+    Collateral(String),
+    #[error("{0} is not a TEE that is known")]
+    Provider(String),
+    #[error("not a certificate: {0}")]
+    NotACertificate(String),
+    #[error("the certificate has no name")]
+    NoName,
+    #[error("the certificate carries no evidence")]
+    NoEvidence,
+    #[error("the certificate is not valid now")]
+    NotValidNow,
     #[error("not the evidence of a TEE: {0}")]
-    Evidence(String),
+    Evidence(#[from] postcard::Error),
     #[error("the evidence is of another certificate")]
     Binding,
+    #[error("the TEE is not one that is accepted")]
+    NotAccepted,
     #[error(transparent)]
     Tdx(#[from] teeware_dcap::Error),
     #[error("the platform is revoked")]
@@ -86,86 +100,11 @@ pub fn binding(key: &[u8], not_before: u64, not_after: u64, name: &str) -> [u8; 
     hash.as_ref().try_into().unwrap()
 }
 
-/// What a TEE gives to prove what it is, with all that checking it needs.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum Evidence {
-    /// A TDX quote, and what Intel publishes that it is checked against.
-    Tdx {
-        quote: Vec<u8>,
-        collateral: Collateral,
-    },
-    /// An SEV-SNP report, and the table of its certificates as the kernel gives it.
-    SevSnp {
-        report: Vec<u8>,
-        certificates: Vec<u8>,
-    },
-    #[cfg(test)]
-    Fake { report_data: Vec<u8> },
-}
-
-/// Evidence that was checked: it is genuine, and of the certificate it came in.
-#[derive(Debug, Clone)]
-pub enum Verified {
-    Tdx {
-        report: Box<teeware_dcap::TdReport>,
-        tcb: teeware_dcap::Tcb,
-    },
-    SevSnp(Box<teeware_sev_snp::Report>),
-    #[cfg(test)]
-    Fake,
-}
-
-impl Evidence {
-    /// Checks that the evidence is genuine at `now` and made for `report_data`.
-    pub fn verify(&self, report_data: &[u8; 64], now: SystemTime) -> Result<Verified> {
-        let (verified, of) = match self {
-            Evidence::Tdx { quote, collateral } => {
-                let quote = Quote::parse(quote)?;
-                let tcb = quote.verify(collateral, now)?;
-                quote.verify_td_attributes()?;
-                if tcb.status == TcbStatus::Revoked {
-                    return Err(Error::Revoked);
-                }
-                let of = quote.report.report_data;
-                (
-                    Verified::Tdx {
-                        report: Box::new(quote.report),
-                        tcb,
-                    },
-                    of,
-                )
-            }
-            Evidence::SevSnp {
-                report,
-                certificates,
-            } => {
-                let report = teeware_sev_snp::Report::parse(report)?;
-                let certificates = teeware_sev_snp::Certificates::parse_table(certificates)?;
-                report.verify(&certificates, now)?;
-                let of = report.report_data;
-                (Verified::SevSnp(Box::new(report)), of)
-            }
-            #[cfg(test)]
-            Evidence::Fake { report_data } => {
-                let of = report_data
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| Error::Binding)?;
-                (Verified::Fake, of)
-            }
-        };
-        if &of != report_data {
-            return Err(Error::Binding);
-        }
-        Ok(verified)
-    }
-}
-
 /// How a TEE gives evidence of itself.
 #[allow(async_fn_in_trait)]
 pub trait Attester {
     /// Evidence made for `report_data`.
-    async fn attest(&self, report_data: [u8; 64]) -> Result<Evidence>;
+    async fn attest(&self, report_data: [u8; 64]) -> Result<Written>;
 }
 
 /// The evidence the kernel gives (`configfs-tsm`): a TDX quote or an SEV-SNP report,
@@ -178,37 +117,29 @@ pub struct KernelReport<F: Fs = LocalFs> {
 
 impl KernelReport {
     pub fn new() -> Result<Self> {
-        let tsm = TsmClient::new().map_err(|e| Error::Attester(e.to_string()))?;
         Ok(Self {
-            tsm,
+            tsm: TsmClient::new()?,
             pcs: PCSClient::default(),
         })
     }
 }
 
 impl<F: Fs> Attester for KernelReport<F> {
-    async fn attest(&self, report_data: [u8; 64]) -> Result<Evidence> {
-        let failed = |e: &dyn std::fmt::Display| Error::Attester(e.to_string());
-        let report = self.tsm.get_report(report_data).map_err(|e| failed(&e))?;
-        match self.tsm.get_provider().map_err(|e| failed(&e))?.as_str() {
+    async fn attest(&self, report_data: [u8; 64]) -> Result<Written> {
+        let report = self.tsm.get_report(report_data)?;
+        match self.tsm.get_provider()?.as_str() {
             "tdx_guest" => {
-                let quote = Quote::parse(&report)?;
-                let collateral = self.pcs.get_tdx_collateral(&quote).await;
-                Ok(Evidence::Tdx {
+                let collateral = self.pcs.get_tdx_collateral(&Quote::parse(&report)?).await;
+                Ok(Written::Tdx {
                     quote: report,
-                    collateral: collateral.map_err(|e| failed(&e))?,
+                    collateral: collateral.map_err(|error| Error::Collateral(error.to_string()))?,
                 })
             }
-            "sev_guest" => {
-                let certificates = self.tsm.get_auxiliary().map_err(|e| failed(&e))?;
-                Ok(Evidence::SevSnp {
-                    report,
-                    certificates,
-                })
-            }
-            other => Err(Error::Attester(format!(
-                "{other} is not a TEE that is known"
-            ))),
+            "sev_guest" => Ok(Written::SevSnp {
+                report,
+                certificates: self.tsm.get_auxiliary()?,
+            }),
+            other => Err(Error::Provider(other.to_string())),
         }
     }
 }
@@ -223,7 +154,7 @@ pub struct AttestedCertificate {
 impl AttestedCertificate {
     /// A certificate for `name` with a new key, valid from now for `validity`.
     pub async fn issue(name: &str, validity: Duration, attester: &impl Attester) -> Result<Self> {
-        let key = KeyPair::generate().map_err(|e| Error::Issue(e.to_string()))?;
+        let key = KeyPair::generate()?;
         let now = SystemTime::now();
         Self::issue_with(&key, name, now, now + validity, attester).await
     }
@@ -237,7 +168,6 @@ impl AttestedCertificate {
         not_after: SystemTime,
         attester: &impl Attester,
     ) -> Result<Self> {
-        let failed = |e: &dyn std::fmt::Display| Error::Issue(e.to_string());
         let seconds = |at: SystemTime| at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let date = |at| time::OffsetDateTime::from_unix_timestamp(seconds(at) as i64);
 
@@ -247,20 +177,18 @@ impl AttestedCertificate {
             seconds(not_after),
             name,
         );
-        let evidence =
-            postcard::to_allocvec(&attester.attest(report_data).await?).map_err(|e| failed(&e))?;
+        let evidence = postcard::to_allocvec(&attester.attest(report_data).await?)?;
 
-        let mut params =
-            rcgen::CertificateParams::new(vec![name.to_string()]).map_err(|e| failed(&e))?;
+        let mut params = rcgen::CertificateParams::new(vec![name.to_string()])?;
         params.distinguished_name = rcgen::DistinguishedName::new();
         params
             .distinguished_name
             .push(rcgen::DnType::CommonName, name);
-        params.not_before = date(not_before).map_err(|e| failed(&e))?;
-        params.not_after = date(not_after).map_err(|e| failed(&e))?;
+        params.not_before = date(not_before)?;
+        params.not_after = date(not_after)?;
         let extension = rcgen::CustomExtension::from_oid_content(EVIDENCE_OID, evidence);
         params.custom_extensions.push(extension);
-        let certificate = params.self_signed(key).map_err(|e| failed(&e))?;
+        let certificate = params.self_signed(key)?;
 
         Ok(Self {
             certificate: certificate.der().clone(),
@@ -277,35 +205,18 @@ impl AttestedCertificate {
     }
 }
 
-/// Which TEEs a client talks to, of those whose evidence is genuine: by their measurements,
-/// say.
-pub trait Policy: Send + Sync {
-    fn accepts(&self, verified: &Verified) -> bool;
-}
-
-impl<F: Fn(&Verified) -> bool + Send + Sync> Policy for F {
-    fn accepts(&self, verified: &Verified) -> bool {
-        self(verified)
-    }
-}
-
 /// Accepts the certificate of a server if it carries evidence that is genuine, made for
 /// that certificate, and of a TEE the policy accepts.
+#[derive(Debug)]
 pub struct AttestedVerifier {
-    policy: Box<dyn Policy>,
+    policy: Policy,
     provider: Arc<CryptoProvider>,
 }
 
-impl std::fmt::Debug for AttestedVerifier {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("AttestedVerifier")
-    }
-}
-
 impl AttestedVerifier {
-    pub fn new(policy: impl Policy + 'static) -> Self {
+    pub fn new(policy: Policy) -> Self {
         Self {
-            policy: Box::new(policy),
+            policy,
             provider: provider(),
         }
     }
@@ -321,38 +232,20 @@ impl AttestedVerifier {
 
     /// Checks `certificate` at `now`, apart from its name.
     pub fn verify(&self, certificate: &[u8], now: SystemTime) -> Result<Verified> {
-        let malformed = |e: &dyn std::fmt::Display| Error::Certificate(e.to_string());
-        let (_, parsed) = X509Certificate::from_der(certificate).map_err(|e| malformed(&e))?;
-        let (not_before, not_after) = (parsed.validity().not_before, parsed.validity().not_after);
+        let certificate = Certificate::parse(certificate)?;
         let seconds = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) as i64;
-        if seconds < not_before.timestamp() || seconds > not_after.timestamp() {
-            return Err(Error::Certificate("it is not valid now".into()));
+        if !(certificate.not_before..=certificate.not_after).contains(&seconds) {
+            return Err(Error::NotValidNow);
         }
-        let name = parsed
-            .subject()
-            .iter_common_name()
-            .next()
-            .and_then(|name| name.as_str().ok());
-        let name = name.ok_or_else(|| Error::Certificate("it has no name".into()))?;
-        let extension = parsed
-            .extensions()
-            .iter()
-            .find(|extension| extension.oid.to_id_string() == EVIDENCE_OID_TEXT)
-            .ok_or_else(|| Error::Certificate("it carries no evidence".into()))?;
-        let evidence: Evidence =
-            postcard::from_bytes(extension.value).map_err(|e| Error::Evidence(e.to_string()))?;
-
         let report_data = binding(
-            parsed.public_key().raw,
-            not_before.timestamp() as u64,
-            not_after.timestamp() as u64,
-            name,
+            &certificate.key,
+            certificate.not_before as u64,
+            certificate.not_after as u64,
+            &certificate.name,
         );
-        let verified = evidence.verify(&report_data, now)?;
+        let verified = certificate.evidence.verify(&report_data, now)?;
         if !self.policy.accepts(&verified) {
-            return Err(Error::Certificate(
-                "its TEE is not one that is accepted".into(),
-            ));
+            return Err(Error::NotAccepted);
         }
         Ok(verified)
     }
@@ -405,21 +298,8 @@ mod tests {
     use super::*;
     use rustls::time_provider::TimeProvider;
     use rustls::{ClientConnection, ServerConnection};
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     const HOUR: Duration = Duration::from_secs(3600);
     const NAME: &str = "tee.test";
-
-    /// A TEE whose evidence is what it was asked for, or for something else.
-    struct Fake(Option<[u8; 64]>);
-
-    impl Attester for Fake {
-        async fn attest(&self, report_data: [u8; 64]) -> Result<Evidence> {
-            Ok(Evidence::Fake {
-                report_data: self.0.unwrap_or(report_data).to_vec(),
-            })
-        }
-    }
 
     #[derive(Debug)]
     struct At(SystemTime);
@@ -471,68 +351,7 @@ mod tests {
     }
 
     fn anyone() -> AttestedVerifier {
-        AttestedVerifier::new(|_: &Verified| true)
-    }
-
-    #[tokio::test]
-    async fn a_connection_needs_evidence_of_its_certificate() -> eyre::Result<()> {
-        let now = SystemTime::now();
-        let certificate = AttestedCertificate::issue(NAME, HOUR, &Fake(None)).await?;
-
-        let asked = Arc::new(AtomicBool::new(false));
-        let seen = asked.clone();
-        let policy = move |verified: &Verified| {
-            seen.store(true, Ordering::Relaxed);
-            matches!(verified, Verified::Fake)
-        };
-        connect(&certificate, AttestedVerifier::new(policy), NAME, now)?;
-        assert!(asked.load(Ordering::Relaxed));
-
-        // Another name, a time out of its dates, a TEE that is not accepted.
-        assert!(connect(&certificate, anyone(), "other.test", now).is_err());
-        assert!(connect(&certificate, anyone(), NAME, now + 2 * HOUR).is_err());
-        assert!(connect(&certificate, anyone(), NAME, now - HOUR).is_err());
-        let nobody = AttestedVerifier::new(|_: &Verified| false);
-        assert!(connect(&certificate, nobody, NAME, now).is_err());
-
-        // Evidence of something else.
-        let other = AttestedCertificate::issue(NAME, HOUR, &Fake(Some([1; 64]))).await?;
-        assert!(connect(&other, anyone(), NAME, now).is_err());
-        assert!(matches!(
-            anyone().verify(&other.certificate, now),
-            Err(Error::Binding)
-        ));
-
-        // The same evidence in a certificate of another key: of the same dates and name.
-        let seconds = |at: SystemTime| at.duration_since(UNIX_EPOCH).unwrap().as_secs();
-        let (key, start) = (
-            KeyPair::generate()?,
-            UNIX_EPOCH + Duration::from_secs(seconds(now)),
-        );
-        let genuine = binding(
-            &key.public_key_der(),
-            seconds(start),
-            seconds(start + HOUR),
-            NAME,
-        );
-        let thief = KeyPair::generate()?;
-        let stolen = AttestedCertificate::issue_with(
-            &thief,
-            NAME,
-            start,
-            start + HOUR,
-            &Fake(Some(genuine)),
-        )
-        .await?;
-        assert!(matches!(
-            anyone().verify(&stolen.certificate, now),
-            Err(Error::Binding)
-        ));
-        let own =
-            AttestedCertificate::issue_with(&key, NAME, start, start + HOUR, &Fake(Some(genuine)))
-                .await?;
-        anyone().verify(&own.certificate, now)?;
-        Ok(())
+        AttestedVerifier::new(Policy::default())
     }
 
     #[tokio::test]
@@ -582,15 +401,63 @@ mod tests {
         let certificate =
             AttestedCertificate::issue_with(&key, NAME, now, now + HOUR, &attester).await?;
 
-        // It booted: what it measured is not nothing.
-        let policy = |verified: &Verified| match verified {
-            Verified::Tdx { report, .. } => report.mr_td != [0; 48],
-            Verified::SevSnp(report) => report.measurement != [0; 48],
-            Verified::Fake => false,
+        // Only a TEE that measures what this one does is accepted.
+        let read = Certificate::parse(&certificate.certificate)?;
+        let policy = match &read.evidence {
+            Evidence::Tdx { quote, .. } => Policy {
+                mr_td: Some(quote.report.mr_td),
+                rtmrs: quote.report.rtmrs.map(Some),
+                ..Policy::default()
+            },
+            Evidence::SevSnp { report, .. } => Policy {
+                measurement: Some(report.measurement),
+                ..Policy::default()
+            },
         };
-        connect(&certificate, AttestedVerifier::new(policy), NAME, now)?;
-        assert!(connect(&certificate, anyone(), "other.test", now).is_err());
-        assert!(connect(&certificate, anyone(), NAME, now + 2 * HOUR).is_err());
+        let accepted = || AttestedVerifier::new(policy.clone());
+        connect(&certificate, accepted(), NAME, now)?;
+
+        // Another name, a time out of its dates.
+        assert!(connect(&certificate, accepted(), "other.test", now).is_err());
+        assert!(connect(&certificate, accepted(), NAME, now + 2 * HOUR).is_err());
+        let refused = accepted().verify(&certificate.certificate, now + 2 * HOUR);
+        assert!(matches!(refused, Err(Error::NotValidNow)));
+
+        // A policy of nothing, of another measurement, and of the other kind of TEE too.
+        let mut other = policy.clone();
+        for value in [&mut other.mr_td, &mut other.measurement] {
+            *value = value.map(|mut value| {
+                value[0] ^= 1;
+                value
+            });
+        }
+        let both = Policy {
+            mr_td: policy.mr_td.or(Some([0; 48])),
+            measurement: policy.measurement.or(Some([0; 48])),
+            ..policy.clone()
+        };
+        for policy in [Policy::default(), other, both] {
+            let refused =
+                AttestedVerifier::new(policy.clone()).verify(&certificate.certificate, now);
+            assert!(matches!(refused, Err(Error::NotAccepted)), "{policy:?}");
+            assert!(connect(&certificate, AttestedVerifier::new(policy), NAME, now).is_err());
+        }
+
+        // The same evidence in a certificate of another key, of the same name and dates.
+        let (_, parsed) = x509_parser::parse_x509_certificate(&certificate.certificate)?;
+        let evidence = parsed.extensions().last().unwrap().value.to_vec();
+        let mut params = rcgen::CertificateParams::new(vec![NAME.to_string()])?;
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, NAME);
+        params.not_before = time::OffsetDateTime::from_unix_timestamp(read.not_before)?;
+        params.not_after = time::OffsetDateTime::from_unix_timestamp(read.not_after)?;
+        let extension = rcgen::CustomExtension::from_oid_content(EVIDENCE_OID, evidence);
+        params.custom_extensions.push(extension);
+        let stolen = params.self_signed(&KeyPair::generate()?)?;
+        let refused = accepted().verify(stolen.der(), now);
+        assert!(matches!(refused, Err(Error::Binding)));
         Ok(())
     }
 }

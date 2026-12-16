@@ -17,7 +17,7 @@ use std::time::Duration;
 use clap::Parser;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ServerConfig};
-use teeware_attested_tls::{AttestedCertificate, AttestedVerifier, KernelReport, Verified};
+use teeware_attested_tls::{AttestedCertificate, AttestedVerifier, KernelReport, Policy};
 use tokio::io::copy_bidirectional;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
@@ -62,11 +62,11 @@ enum Command {
     },
 }
 
-/// A measurement a TEE is expected to have.
+/// A measurement a TEE is expected to have, as `name=hex`.
 #[derive(Debug, Clone)]
 struct Expected {
     name: String,
-    value: Vec<u8>,
+    value: [u8; 48],
 }
 
 const NAMES: [&str; 6] = ["mrtd", "rtmr0", "rtmr1", "rtmr2", "rtmr3", "measurement"];
@@ -80,33 +80,28 @@ impl FromStr for Expected {
             return Err(format!("{name} is not one of {}", NAMES.join(", ")));
         }
         let value = hex::decode(value).map_err(|e| e.to_string())?;
-        if value.len() != 48 {
-            return Err("a measurement is 48 bytes".into());
-        }
         Ok(Self {
             name: name.into(),
-            value,
+            value: value.try_into().map_err(|_| "a measurement is 48 bytes")?,
         })
     }
 }
 
-/// Whether the TEE of `verified` measures all of `expected`, which is not nothing.
-fn accepts(expected: &[Expected], verified: &Verified) -> bool {
-    let measured = |name: &str| -> Option<&[u8]> {
-        match verified {
-            Verified::Tdx { report, .. } if name == "mrtd" => Some(&report.mr_td),
-            Verified::Tdx { report, .. } => {
-                let register: usize = name.strip_prefix("rtmr")?.parse().ok()?;
-                Some(report.rtmrs.get(register)?)
-            }
-            Verified::SevSnp(report) if name == "measurement" => Some(&report.measurement),
-            Verified::SevSnp(_) => None,
+/// The policy that all of `expected` makes.
+fn policy(expected: &[Expected]) -> Policy {
+    let mut policy = Policy::default();
+    for Expected { name, value } in expected {
+        let register = name
+            .strip_prefix("rtmr")
+            .and_then(|n| n.parse::<usize>().ok());
+        match (name.as_str(), register) {
+            ("mrtd", _) => policy.mr_td = Some(*value),
+            ("measurement", _) => policy.measurement = Some(*value),
+            (_, Some(register)) => policy.rtmrs[register] = Some(*value),
+            _ => unreachable!("the names are those of NAMES"),
         }
-    };
-    !expected.is_empty()
-        && expected
-            .iter()
-            .all(|e| measured(&e.name) == Some(&e.value[..]))
+    }
+    policy
 }
 
 /// Takes TLS connections and passes each on to `upstream`, with the configuration that
@@ -207,8 +202,7 @@ async fn main() -> eyre::Result<()> {
                 .rsplit_once(':')
                 .map_or(server.as_str(), |(host, _)| host);
             let name = ServerName::try_from(name.unwrap_or(host.to_string()))?;
-            let verifier =
-                AttestedVerifier::new(move |verified: &Verified| accepts(&expect, verified));
+            let verifier = AttestedVerifier::new(policy(&expect));
             let config = Arc::new(verifier.client_config()?);
             forward(TcpListener::bind(&listen).await?, server, name, config).await
         }
@@ -286,66 +280,23 @@ mod tests {
     }
 
     #[test]
-    fn a_tee_is_accepted_by_what_it_measures() {
-        let expected = |text: &str| Expected::from_str(text).unwrap();
+    fn what_is_expected_makes_the_policy() {
+        let expected = |text: &str| Expected::from_str(text);
         let hex = |byte: u8| hex::encode([byte; 48]);
-
-        let mut report = [0; 1184];
-        report[0] = 2;
-        report[0x34] = 1;
-        report[0x90..0xc0].fill(7);
-        let snp = Verified::SevSnp(Box::new(teeware_sev_snp::Report::parse(&report).unwrap()));
-        assert!(accepts(
-            &[expected(&format!("measurement={}", hex(7)))],
-            &snp
-        ));
-        assert!(!accepts(
-            &[expected(&format!("measurement={}", hex(8)))],
-            &snp
-        ));
-        // Nothing expected accepts nothing, and what is of TDX is not of SEV-SNP.
-        assert!(!accepts(&[], &snp));
-        assert!(!accepts(&[expected(&format!("mrtd={}", hex(7)))], &snp));
-
-        let mut rtmrs = [[0; 48]; 4];
-        rtmrs[2] = [5; 48];
-        let tdx = Verified::Tdx {
-            report: Box::new(teeware_dcap::TdReport {
-                tee_tcb_svn: [0; 16],
-                mr_seam: [0; 48],
-                mr_signer_seam: [0; 48],
-                seam_attributes: [0; 8],
-                td_attributes: [0; 8],
-                xfam: [0; 8],
-                mr_td: [3; 48],
-                mr_config_id: [0; 48],
-                mr_owner: [0; 48],
-                mr_owner_config: [0; 48],
-                rtmrs,
-                report_data: [0; 64],
-            }),
-            tcb: teeware_dcap::Tcb {
-                status: teeware_dcap::TcbStatus::UpToDate,
-                date: String::new(),
-                advisory_ids: vec![],
-            },
+        let made = policy(&[
+            expected(&format!("mrtd={}", hex(3))).unwrap(),
+            expected(&format!("rtmr2={}", hex(5))).unwrap(),
+            expected(&format!("measurement={}", hex(7))).unwrap(),
+        ]);
+        let said = Policy {
+            mr_td: Some([3; 48]),
+            rtmrs: [None, None, Some([5; 48]), None],
+            measurement: Some([7; 48]),
         };
-        let both = [
-            expected(&format!("mrtd={}", hex(3))),
-            expected(&format!("rtmr2={}", hex(5))),
-        ];
-        assert!(accepts(&both, &tdx));
-        // All must hold, each in its own register.
-        assert!(!accepts(
-            &[both[0].clone(), expected(&format!("rtmr1={}", hex(5)))],
-            &tdx
-        ));
-        assert!(!accepts(
-            &[expected(&format!("measurement={}", hex(3)))],
-            &tdx
-        ));
+        assert_eq!(made, said);
+        assert_eq!(policy(&[]), Policy::default());
 
-        assert!(Expected::from_str("rtmr9=00").is_err());
-        assert!(Expected::from_str(&format!("mrtd={}", "00".repeat(32))).is_err());
+        assert!(expected("rtmr9=00").is_err());
+        assert!(expected(&format!("mrtd={}", "00".repeat(32))).is_err());
     }
 }
