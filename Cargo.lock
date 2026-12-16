@@ -1352,6 +1352,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "predict-measurements"
+version = "0.2.0"
+dependencies = [
+ "eyre",
+ "teeware-measure",
+]
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.95"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2043,6 +2051,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tdx-quote"
+version = "0.2.0"
+dependencies = [
+ "eyre",
+ "teeware-dcap",
+ "teeware-pcs-client",
+ "teeware-tsm-configfs",
+ "tokio",
+]
+
+[[package]]
 name = "teeware-dcap"
 version = "0.2.0"
 dependencies = [
@@ -2577,6 +2596,14 @@ name = "vcpkg"
 version = "0.2.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
+
+[[package]]
+name = "verify-offline"
+version = "0.2.0"
+dependencies = [
+ "eyre",
+ "teeware-dcap",
+]
 
 [[package]]
 name = "version_check"
