@@ -32,7 +32,8 @@ impl KdsClient {
 
     /// The certificates `report` is verified with, for
     /// [`teeware_sev_snp::Report::verify`]: that of the key of its chip at its versions,
-    /// and those of AMD above it.
+    /// and those of AMD above it. Not for a report signed with a cloud's key (VLEK), as on
+    /// AWS: AMD gives that certificate to the cloud alone, and the host hands it over.
     pub async fn get_certificates(&self, report: &Report) -> eyre::Result<Certificates> {
         let chip: String = report.chip_id.iter().map(|b| format!("{b:02x}")).collect();
         let tcb = report.reported_tcb;
@@ -52,7 +53,7 @@ impl KdsClient {
             )
         };
         Ok(Certificates {
-            vcek,
+            signer: vcek,
             ask: next()?.contents,
             ark: next()?.contents,
         })

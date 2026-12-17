@@ -27,7 +27,7 @@
 
 mod types;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ring::digest::{digest, SHA512};
@@ -39,6 +39,7 @@ use rustls::{ClientConfig, DigitallySignedStruct, ServerConfig, SignatureScheme}
 use teeware_dcap::Quote;
 use teeware_pcs_client::PCSClient;
 use teeware_tsm_configfs::{Fs, LocalFs, Provider, TsmClient, TsmError};
+use teeware_tss_client::{DeviceTransport, Transport, TssClient};
 
 pub use rcgen::KeyPair;
 pub use types::{Certificate, Evidence, Policy, Verified, Written};
@@ -78,6 +79,8 @@ pub enum Error {
     #[error(transparent)]
     SevSnp(#[from] teeware_sev_snp::Error),
     #[error(transparent)]
+    Nitro(#[from] teeware_nitro::Error),
+    #[error(transparent)]
     Tls(#[from] rustls::Error),
 }
 
@@ -106,23 +109,33 @@ pub trait Attester {
 }
 
 /// The evidence the kernel gives (`configfs-tsm`): a TDX quote or an SEV-SNP report,
-/// whichever the machine is.
-pub struct KernelReport<F: Fs = LocalFs> {
+/// whichever the machine is. On AWS, with the document of the instance's NitroTPM.
+pub struct KernelReport<F: Fs = LocalFs, T: Transport = DeviceTransport> {
     pub tsm: TsmClient<F>,
     /// Where Intel's collateral of a TDX quote is fetched.
     pub pcs: PCSClient,
+    /// The NitroTPM, on an AWS instance that has one.
+    pub nitro: Option<Mutex<TssClient<T>>>,
 }
 
 impl KernelReport {
     pub fn new() -> Result<Self> {
+        const TPM: &str = "/dev/tpmrm0";
+        // Other clouds' TPMs give no such document.
+        let vendor = std::fs::read_to_string("/sys/class/dmi/id/sys_vendor").unwrap_or_default();
+        let nitro = match vendor.trim() == "Amazon EC2" && std::path::Path::new(TPM).exists() {
+            true => Some(DeviceTransport::open(TPM).map_err(teeware_nitro::Error::from)?),
+            false => None,
+        };
         Ok(Self {
             tsm: TsmClient::new()?,
             pcs: PCSClient::default(),
+            nitro: nitro.map(|tpm| Mutex::new(TssClient::new(tpm))),
         })
     }
 }
 
-impl<F: Fs> Attester for KernelReport<F> {
+impl<F: Fs, T: Transport> Attester for KernelReport<F, T> {
     async fn attest(&self, report_data: [u8; 64]) -> Result<Written> {
         let report = self.tsm.get_report(report_data)?;
         match self.tsm.get_provider()? {
@@ -136,6 +149,13 @@ impl<F: Fs> Attester for KernelReport<F> {
             Provider::SevSnp => Ok(Written::SevSnp {
                 report,
                 certificates: self.tsm.get_auxiliary()?,
+                nitro: match &self.nitro {
+                    Some(tpm) => {
+                        let mut tpm = tpm.lock().unwrap_or_else(|e| e.into_inner());
+                        Some(teeware_nitro::attest(&mut tpm, &report_data, None)?)
+                    }
+                    None => None,
+                },
             }),
         }
     }
@@ -146,6 +166,8 @@ impl<F: Fs> Attester for KernelReport<F> {
 pub struct AttestedCertificate {
     pub certificate: CertificateDer<'static>,
     pub key: PrivateKeyDer<'static>,
+    /// Until when clients accept it: the end of its validity, or of its evidence's.
+    pub expires: SystemTime,
 }
 
 impl AttestedCertificate {
@@ -174,7 +196,9 @@ impl AttestedCertificate {
             seconds(not_after),
             name,
         );
-        let evidence = postcard::to_allocvec(&attester.attest(report_data).await?)?;
+        let written = attester.attest(report_data).await?;
+        let evidence = postcard::to_allocvec(&written)?;
+        let expires = Evidence::try_from(written)?.expires()?;
 
         let mut params = rcgen::CertificateParams::new(vec![name.to_string()])?;
         params.distinguished_name = rcgen::DistinguishedName::new();
@@ -190,6 +214,7 @@ impl AttestedCertificate {
         Ok(Self {
             certificate: certificate.der().clone(),
             key: PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+            expires: expires.map_or(not_after, |expires| expires.min(not_after)),
         })
     }
 
@@ -293,6 +318,8 @@ impl ServerCertVerifier for AttestedVerifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+
     use rustls::time_provider::TimeProvider;
     use rustls::{ClientConnection, ServerConnection};
     const HOUR: Duration = Duration::from_secs(3600);
@@ -359,6 +386,7 @@ mod tests {
             Ok(AttestedCertificate {
                 certificate: params.self_signed(&key)?.der().clone(),
                 key: PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+                expires: now + HOUR,
             })
         };
         let mut params = rcgen::CertificateParams::new(vec![NAME.to_string()])?;
@@ -381,7 +409,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_tee_is_connected_to() -> eyre::Result<()> {
-        use teeware_test_support::{new_test_http_client, test_now, test_tee, testdata_dir};
+        use teeware_test_support::{
+            new_test_http_client, test_now, test_platform, test_tee, testdata_dir,
+        };
+        use teeware_tss_client::new_test_tss_client;
 
         let dir = testdata_dir!();
         let now = test_now(&dir)?;
@@ -394,6 +425,10 @@ mod tests {
         let attester = KernelReport {
             tsm: teeware_tsm_configfs::new_test_tsm_client(&dir)?,
             pcs: PCSClient::new(new_test_http_client(&dir)),
+            nitro: match test_platform().starts_with("aws") {
+                true => Some(Mutex::new(new_test_tss_client(&dir)?)),
+                false => None,
+            },
         };
         let certificate =
             AttestedCertificate::issue_with(&key, NAME, now, now + HOUR, &attester).await?;
@@ -406,8 +441,15 @@ mod tests {
                 rtmrs: quote.report.rtmrs.map(Some),
                 ..Policy::default()
             },
-            Evidence::SevSnp { report, .. } => Policy {
+            Evidence::SevSnp { report, nitro, .. } => Policy {
                 measurement: Some(report.measurement),
+                pcrs: nitro.iter().flat_map(|document| &document.pcrs).try_fold(
+                    BTreeMap::new(),
+                    |mut pcrs, (pcr, value)| {
+                        pcrs.insert(*pcr, value[..].try_into()?);
+                        eyre::Ok(pcrs)
+                    },
+                )?,
                 ..Policy::default()
             },
         };
@@ -433,7 +475,10 @@ mod tests {
             measurement: policy.measurement.or(Some([0; 48])),
             ..policy.clone()
         };
-        for policy in [Policy::default(), other, both] {
+        // A PCR that is another, or that the TEE does not say.
+        let mut pcr = policy.clone();
+        pcr.pcrs.entry(4).or_insert([0; 48])[0] ^= 1;
+        for policy in [Policy::default(), other, both, pcr] {
             let refused =
                 AttestedVerifier::new(policy.clone()).verify(&certificate.certificate, now);
             assert!(matches!(refused, Err(Error::NotAccepted)), "{policy:?}");

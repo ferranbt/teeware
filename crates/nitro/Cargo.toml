@@ -1,0 +1,24 @@
+[package]
+name = "teeware-nitro"
+description = "AWS NitroTPM attestation documents: asking for one, and verifying it"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+exclude = ["testdata"]
+
+[dependencies]
+ciborium = "0.2"
+coset = "0.4"
+ring = "0.17"
+serde = { version = "1.0", features = ["derive"] }
+serde_bytes = "0.11"
+teeware-tss-client.workspace = true
+thiserror.workspace = true
+x509-parser = { version = "0.17.0", features = ["verify"] }
+
+[dev-dependencies]
+eyre.workspace = true
+teeware-test-support.workspace = true
