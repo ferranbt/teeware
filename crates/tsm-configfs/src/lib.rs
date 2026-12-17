@@ -19,6 +19,15 @@ const TSM_BASE_PATH: &str = "/sys/kernel/config/tsm/report";
 pub enum TsmError {
     Io(std::io::Error),
     NotAvailable,
+    /// The kernel attests with something this crate does not know.
+    Provider(String),
+}
+
+/// What the kernel attests with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Provider {
+    Tdx,
+    SevSnp,
 }
 
 impl std::error::Error for TsmError {}
@@ -209,11 +218,14 @@ impl<F: Fs> TsmClient<F> {
         self.fs.read(self.session_path.join("auxblob"))
     }
 
-    /// Get the TSM provider name
-    pub fn get_provider(&self) -> Result<String> {
+    /// What the kernel attests with.
+    pub fn get_provider(&self) -> Result<Provider> {
         let provider_path = self.session_path.join("provider");
-        let provider = self.fs.read_to_string(&provider_path)?;
-        Ok(provider.trim().to_string())
+        match self.fs.read_to_string(&provider_path)?.trim() {
+            "tdx_guest" => Ok(Provider::Tdx),
+            "sev_guest" => Ok(Provider::SevSnp),
+            other => Err(TsmError::Provider(other.to_string())),
+        }
     }
 }
 
@@ -233,8 +245,7 @@ mod tests {
     #[test]
     fn a_report_is_taken() -> eyre::Result<()> {
         let client = new_test_tsm_client(&teeware_test_support::testdata_dir!())?;
-        // `tdx_guest` in a trust domain, `sev_guest` under SEV-SNP.
-        assert!(client.get_provider()?.ends_with("_guest"));
+        client.get_provider()?;
         let report = client.get_report([0x42; 64])?;
         // The report holds what it was asked for.
         assert!(report.windows(64).any(|window| window == [0x42; 64]));

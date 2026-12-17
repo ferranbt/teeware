@@ -38,7 +38,7 @@ use rustls::server::ParsedCertificate;
 use rustls::{ClientConfig, DigitallySignedStruct, ServerConfig, SignatureScheme};
 use teeware_dcap::Quote;
 use teeware_pcs_client::PCSClient;
-use teeware_tsm_configfs::{Fs, LocalFs, TsmClient, TsmError};
+use teeware_tsm_configfs::{Fs, LocalFs, Provider, TsmClient, TsmError};
 
 pub use rcgen::KeyPair;
 pub use types::{Certificate, Evidence, Policy, Verified, Written};
@@ -57,8 +57,6 @@ pub enum Error {
     Kernel(#[from] TsmError),
     #[error("Intel's collateral cannot be fetched: {0}")]
     Collateral(String),
-    #[error("{0} is not a TEE that is known")]
-    Provider(String),
     #[error("not a certificate: {0}")]
     NotACertificate(String),
     #[error("the certificate has no name")]
@@ -127,19 +125,18 @@ impl KernelReport {
 impl<F: Fs> Attester for KernelReport<F> {
     async fn attest(&self, report_data: [u8; 64]) -> Result<Written> {
         let report = self.tsm.get_report(report_data)?;
-        match self.tsm.get_provider()?.as_str() {
-            "tdx_guest" => {
+        match self.tsm.get_provider()? {
+            Provider::Tdx => {
                 let collateral = self.pcs.get_tdx_collateral(&Quote::parse(&report)?).await;
                 Ok(Written::Tdx {
                     quote: report,
                     collateral: collateral.map_err(|error| Error::Collateral(error.to_string()))?,
                 })
             }
-            "sev_guest" => Ok(Written::SevSnp {
+            Provider::SevSnp => Ok(Written::SevSnp {
                 report,
                 certificates: self.tsm.get_auxiliary()?,
             }),
-            other => Err(Error::Provider(other.to_string())),
         }
     }
 }
