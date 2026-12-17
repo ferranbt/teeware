@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        platform: [gcp-tdx, gcp-sev-snp, azure-tdx, azure-sev-snp]
+        platform: [gcp-tdx, gcp-sev-snp, azure-tdx, azure-sev-snp, aws-sev-snp]
     env:
       TEEWARE_PLATFORM: ${{ matrix.platform }}
     steps:

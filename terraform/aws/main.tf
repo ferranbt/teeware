@@ -1,5 +1,5 @@
 # The TEE the tests run on when TEEWARE_TEE is set (see the README), on AWS: one SEV-SNP
-# VM, reachable by SSH from one address.
+# VM with a NitroTPM, reachable by SSH from one address.
 #
 #   terraform apply -var allowed_cidr="$(curl -4 -s ifconfig.me)/32"
 #   export TEEWARE_TEE="$(terraform output -raw host)"
@@ -7,7 +7,7 @@
 #   terraform destroy ...
 #
 # The VM turns itself off an hour after it boots, and AWS deletes it when it does: its
-# firewall rule and key stay until the destroy.
+# firewall rule and image stay until the destroy.
 
 terraform {
   required_providers {
@@ -56,6 +56,27 @@ data "aws_ami" "ubuntu" {
   }
 }
 
+# No one publishes an Ubuntu with a NitroTPM: it is registered from a copy of Canonical's.
+resource "aws_ami_copy" "ubuntu" {
+  name              = "teeware-tee-ubuntu"
+  source_ami_id     = data.aws_ami.ubuntu.id
+  source_ami_region = var.region
+}
+
+resource "aws_ami" "tee" {
+  name                = "teeware-tee"
+  virtualization_type = "hvm"
+  ena_support         = true
+  boot_mode           = "uefi"
+  tpm_support         = "v2.0"
+  root_device_name    = aws_ami_copy.ubuntu.root_device_name
+  ebs_block_device {
+    device_name = aws_ami_copy.ubuntu.root_device_name
+    snapshot_id = aws_ami_copy.ubuntu.root_snapshot_id
+    volume_type = "gp3"
+  }
+}
+
 resource "aws_security_group" "ssh" {
   name        = "teeware-tee-ssh"
   description = "SSH to the teeware test VM"
@@ -76,7 +97,7 @@ resource "aws_security_group" "ssh" {
 }
 
 resource "aws_instance" "tee" {
-  ami                    = data.aws_ami.ubuntu.id
+  ami                    = aws_ami.tee.id
   instance_type          = "m6a.large"
   vpc_security_group_ids = [aws_security_group.ssh.id]
   tags                   = { Name = "teeware-tee" }

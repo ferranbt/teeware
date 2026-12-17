@@ -12,7 +12,7 @@
 
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use clap::Parser;
 use rustls::pki_types::ServerName;
@@ -40,7 +40,8 @@ enum Command {
         /// The name in the certificate: what clients call this end.
         #[arg(long)]
         name: String,
-        /// How long a certificate is valid; a new one is made at half of it.
+        /// How long a certificate is valid; a new one is made at half of it, or of what its
+        /// evidence is good for if that is less.
         #[arg(long, default_value_t = 24)]
         validity_hours: u64,
     },
@@ -56,7 +57,8 @@ enum Command {
         #[arg(long)]
         name: Option<String>,
         /// What the TEE must measure, as `name=hex`: `mrtd` and `rtmr0` to `rtmr3` of a
-        /// TDX domain, `measurement` of an SEV-SNP guest. All that are given must hold.
+        /// TDX domain, `measurement` of an SEV-SNP guest, and `pcr0` to `pcr23` of the
+        /// NitroTPM of one on AWS. All that are given must hold.
         #[arg(long, required = true)]
         expect: Vec<Expected>,
     },
@@ -69,37 +71,46 @@ struct Expected {
     value: [u8; 48],
 }
 
-const NAMES: [&str; 6] = ["mrtd", "rtmr0", "rtmr1", "rtmr2", "rtmr3", "measurement"];
-
 impl FromStr for Expected {
     type Err = String;
 
     fn from_str(text: &str) -> Result<Self, String> {
         let (name, value) = text.split_once('=').ok_or("it is not name=hex")?;
-        if !NAMES.contains(&name) {
-            return Err(format!("{name} is not one of {}", NAMES.join(", ")));
-        }
         let value = hex::decode(value).map_err(|e| e.to_string())?;
-        Ok(Self {
+        let expected = Self {
             name: name.into(),
             value: value.try_into().map_err(|_| "a measurement is 48 bytes")?,
-        })
+        };
+        match expected.add_to(&mut Policy::default()) {
+            Some(()) => Ok(expected),
+            None => Err(format!("there is no measurement {name}")),
+        }
+    }
+}
+
+impl Expected {
+    /// Has `policy` expect this too. None if nothing is measured under that name.
+    fn add_to(&self, policy: &mut Policy) -> Option<()> {
+        let number = |kind| self.name.strip_prefix(kind)?.parse::<u32>().ok();
+        match self.name.as_str() {
+            "mrtd" => policy.mr_td = Some(self.value),
+            "measurement" => policy.measurement = Some(self.value),
+            _ => match (number("rtmr"), number("pcr")) {
+                (Some(i), _) => *policy.rtmrs.get_mut(i as usize)? = Some(self.value),
+                (_, Some(i @ 0..=23)) => _ = policy.pcrs.insert(i, self.value),
+                _ => return None,
+            },
+        }
+        Some(())
     }
 }
 
 /// The policy that all of `expected` makes.
 fn policy(expected: &[Expected]) -> Policy {
     let mut policy = Policy::default();
-    for Expected { name, value } in expected {
-        let register = name
-            .strip_prefix("rtmr")
-            .and_then(|n| n.parse::<usize>().ok());
-        match (name.as_str(), register) {
-            ("mrtd", _) => policy.mr_td = Some(*value),
-            ("measurement", _) => policy.measurement = Some(*value),
-            (_, Some(register)) => policy.rtmrs[register] = Some(*value),
-            _ => unreachable!("the names are those of NAMES"),
-        }
+    for expected in expected {
+        // Known to be one: it was read.
+        expected.add_to(&mut policy);
     }
     policy
 }
@@ -154,9 +165,12 @@ async fn forward(
     }
 }
 
-async fn issue(name: &str, validity: Duration) -> eyre::Result<Arc<ServerConfig>> {
+/// A configuration with a new certificate, and how long until it is to be renewed.
+async fn issue(name: &str, validity: Duration) -> eyre::Result<(Arc<ServerConfig>, Duration)> {
     let certificate = AttestedCertificate::issue(name, validity, &KernelReport::new()?).await?;
-    Ok(Arc::new(certificate.server_config()?))
+    let left = certificate.expires.duration_since(SystemTime::now());
+    let wait = (left.unwrap_or_default() / 2).max(RETRY);
+    Ok((Arc::new(certificate.server_config()?), wait))
 }
 
 #[tokio::main]
@@ -169,15 +183,15 @@ async fn main() -> eyre::Result<()> {
             validity_hours,
         } => {
             let validity = Duration::from_secs(validity_hours * 3600);
-            let (renewed, config) = watch::channel(issue(&name, validity).await?);
+            let (first, mut wait) = issue(&name, validity).await?;
+            let (renewed, config) = watch::channel(first);
             let renew = async {
-                let mut wait = validity / 2;
                 loop {
                     tokio::time::sleep(wait).await;
                     wait = match issue(&name, validity).await {
-                        Ok(config) => {
+                        Ok((config, wait)) => {
                             renewed.send_replace(config);
-                            validity / 2
+                            wait
                         }
                         Err(error) => {
                             eprintln!("the certificate is not renewed: {error}");
@@ -287,16 +301,20 @@ mod tests {
             expected(&format!("mrtd={}", hex(3))).unwrap(),
             expected(&format!("rtmr2={}", hex(5))).unwrap(),
             expected(&format!("measurement={}", hex(7))).unwrap(),
+            expected(&format!("pcr4={}", hex(9))).unwrap(),
         ]);
         let said = Policy {
             mr_td: Some([3; 48]),
             rtmrs: [None, None, Some([5; 48]), None],
             measurement: Some([7; 48]),
+            pcrs: [(4, [9; 48])].into(),
         };
         assert_eq!(made, said);
         assert_eq!(policy(&[]), Policy::default());
 
-        assert!(expected("rtmr9=00").is_err());
+        for name in ["rtmr4", "pcr24", "pcr", "other"] {
+            assert!(expected(&format!("{name}={}", hex(1))).is_err(), "{name}");
+        }
         assert!(expected(&format!("mrtd={}", "00".repeat(32))).is_err());
     }
 }

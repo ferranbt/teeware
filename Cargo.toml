@@ -16,6 +16,7 @@ members = [
     "crates/nvidia-client",
     "crates/nvidia-verifier",
     "crates/nvml",
+    "crates/nitro",
     "crates/tss-client",
     "crates/tss-client-gcp",
     "crates/tss-client-azure",
@@ -49,3 +50,4 @@ teeware-sev-snp = { path = "crates/sev-snp", version = "0.2.1" }
 teeware-attested-tls = { path = "crates/attested-tls", version = "0.2.1" }
 teeware-pcs-client = { path = "crates/pcs-client", version = "0.2.1" }
 teeware-tsm-configfs = { path = "crates/tsm-configfs", version = "0.2.1" }
+teeware-nitro = { path = "crates/nitro", version = "0.2.1" }

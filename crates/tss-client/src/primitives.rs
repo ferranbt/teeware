@@ -3,7 +3,10 @@ use teeware_tss_serde::{Tpm2b, Tpm2bOf, TssDeserialize, TssError, TssSerialize};
 use crate::PcrSelection;
 
 pub mod commands {
+    pub const NV_UNDEFINE_SPACE: u32 = 0x00000122;
+    pub const NV_DEFINE_SPACE: u32 = 0x0000012A;
     pub const CREATE_PRIMARY: u32 = 0x00000131;
+    pub const NV_WRITE: u32 = 0x00000137;
     pub const DICTIONARY_ATTACK_LOCK_RESET: u32 = 0x00000139;
     pub const PCR_RESET: u32 = 0x0000013D;
     pub const READ_PUBLIC: u32 = 0x00000173;
@@ -205,7 +208,7 @@ pub struct PcrReadResponse {
 }
 
 /// The public area of an NV index (`TPMS_NV_PUBLIC`).
-#[derive(Debug, Clone, TssDeserialize)]
+#[derive(Debug, Clone, TssSerialize, TssDeserialize)]
 pub struct NvPublic {
     pub index: u32,
     pub name_algorithm: u16,
@@ -235,6 +238,20 @@ pub struct ReadPublicResponse {
 pub struct NvReadParameters {
     pub size: u16,
     pub offset: u16,
+}
+
+/// The parameters of `TPM2_NV_Write`.
+#[derive(Debug, TssSerialize)]
+pub struct NvWriteParameters {
+    pub data: Tpm2b,
+    pub offset: u16,
+}
+
+/// The parameters of `TPM2_NV_DefineSpace`.
+#[derive(Debug, TssSerialize)]
+pub struct NvDefineSpaceParameters {
+    pub auth: Tpm2b,
+    pub public: Tpm2bOf<NvPublic>,
 }
 
 /// What a new key is given beside its public area (`TPMS_SENSITIVE_CREATE`).

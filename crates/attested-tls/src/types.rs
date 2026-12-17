@@ -1,9 +1,11 @@
 //! The types of attested TLS, and how each is written.
 
+use std::collections::BTreeMap;
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use teeware_dcap::{Collateral, Quote, Tcb, TcbStatus, TdReport};
+use teeware_nitro::Document;
 use teeware_sev_snp::{Certificates, Report};
 use x509_parser::prelude::{FromDer, X509Certificate};
 
@@ -18,10 +20,12 @@ pub enum Written {
         quote: Vec<u8>,
         collateral: Collateral,
     },
-    /// An SEV-SNP report, and the table of its certificates as the kernel gives it.
+    /// An SEV-SNP report, the table of its certificates as the kernel gives it, and on AWS
+    /// the document of the instance's NitroTPM, if it has one.
     SevSnp {
         report: Vec<u8>,
         certificates: Vec<u8>,
+        nitro: Option<Vec<u8>>,
     },
 }
 
@@ -35,6 +39,7 @@ pub enum Evidence {
     SevSnp {
         report: Box<Report>,
         certificates: Certificates,
+        nitro: Option<Box<Document>>,
     },
 }
 
@@ -50,9 +55,14 @@ impl TryFrom<Written> for Evidence {
             Written::SevSnp {
                 report,
                 certificates,
+                nitro,
             } => Evidence::SevSnp {
                 report: Box::new(Report::parse(&report)?),
                 certificates: Certificates::parse_table(&certificates)?,
+                nitro: match nitro {
+                    Some(document) => Some(Box::new(Document::parse(&document)?)),
+                    None => None,
+                },
             },
         })
     }
@@ -61,8 +71,14 @@ impl TryFrom<Written> for Evidence {
 /// Evidence that was checked: it is genuine, and of the certificate it came in.
 #[derive(Debug, Clone)]
 pub enum Verified {
-    Tdx { report: Box<TdReport>, tcb: Tcb },
-    SevSnp(Box<Report>),
+    Tdx {
+        report: Box<TdReport>,
+        tcb: Tcb,
+    },
+    SevSnp {
+        report: Box<Report>,
+        nitro: Option<Box<Document>>,
+    },
 }
 
 impl Evidence {
@@ -81,9 +97,16 @@ impl Evidence {
             Evidence::SevSnp {
                 report,
                 certificates,
+                nitro,
             } => {
                 report.verify(certificates, now)?;
-                (Verified::SevSnp(report.clone()), report.report_data)
+                // Made for what the report is, which is checked below: that is its nonce.
+                if let Some(document) = nitro {
+                    document.verify(&report.report_data, now)?;
+                }
+                let (report, nitro) = (report.clone(), nitro.clone());
+                let of = report.report_data;
+                (Verified::SevSnp { report, nitro }, of)
             }
         };
         if &of != report_data {
@@ -91,10 +114,23 @@ impl Evidence {
         }
         Ok(verified)
     }
+
+    /// When it stops verifying, where that is sooner than a certificate's own dates: AWS's
+    /// documents last some hours.
+    pub fn expires(&self) -> Result<Option<SystemTime>> {
+        Ok(match self {
+            Evidence::SevSnp {
+                nitro: Some(document),
+                ..
+            } => Some(document.expires()?),
+            _ => None,
+        })
+    }
 }
 
 /// The certificate of a server, as it is read: what its evidence is to be of, and the
-/// evidence. Nothing of it is checked yet.
+/// evidence. Its own key signed it, so whoever holds that key put the evidence there; nothing
+/// else of it is checked yet.
 #[derive(Debug, Clone)]
 pub struct Certificate {
     pub name: String,
@@ -110,6 +146,9 @@ impl Certificate {
     pub fn parse(der: &[u8]) -> Result<Self> {
         let (_, parsed) = X509Certificate::from_der(der)
             .map_err(|error| Error::NotACertificate(error.to_string()))?;
+        parsed
+            .verify_signature(None)
+            .map_err(|_| Error::NotACertificate("its own key did not sign it".into()))?;
         let mut names = parsed.subject().iter_common_name();
         let name = names.next().and_then(|name| name.as_str().ok());
         let mut extensions = parsed.extensions().iter();
@@ -137,6 +176,9 @@ pub struct Policy {
     pub rtmrs: [Option<[u8; 48]>; 4],
     /// Of an SEV-SNP guest.
     pub measurement: Option<[u8; 48]>,
+    /// PCRs of the NitroTPM of an AWS instance, which is an SEV-SNP guest too. There
+    /// `measurement` is of the firmware alone: what was booted is in these.
+    pub pcrs: BTreeMap<u32, [u8; 48]>,
 }
 
 impl Policy {
@@ -151,12 +193,16 @@ impl Policy {
                         .is_none_or(|expected| expected == measured)
                 };
                 self.measurement.is_none()
+                    && self.pcrs.is_empty()
                     && expected.clone().any(Option::is_some)
                     && expected.zip(measured).all(holds)
             }
-            Verified::SevSnp(report) => {
+            Verified::SevSnp { report, nitro } => {
+                let pcr = |pcr| nitro.as_ref()?.pcrs.get(pcr).map(|value| &value[..]);
                 expected.clone().all(Option::is_none)
-                    && self.measurement == Some(report.measurement)
+                    && (self.measurement.is_some() || !self.pcrs.is_empty())
+                    && self.measurement.is_none_or(|m| m == report.measurement)
+                    && self.pcrs.iter().all(|(i, value)| pcr(i) == Some(value))
             }
         }
     }
