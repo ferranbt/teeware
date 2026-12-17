@@ -4,7 +4,8 @@ use std::io::Read;
 
 use teeware_measure::{diff, measurements, predict, Boot, EventLog, Platform, Stub, PHASES};
 
-const USAGE: &str = "usage: predict-measurements <gcp-tdx|gcp-sev-snp|azure-tdx|azure-sev-snp> \
+const USAGE: &str = "usage: predict-measurements \
+                     <gcp-tdx|gcp-sev-snp|azure-tdx|azure-sev-snp|aws-sev-snp> \
                      <unified kernel image> <disk> [shim] [--tpm-log <file>] [--ccel <file>]";
 
 fn main() -> eyre::Result<()> {
@@ -22,13 +23,7 @@ fn main() -> eyre::Result<()> {
     let [platform, image, disk, shim @ ..] = &arguments[..] else {
         eyre::bail!(USAGE);
     };
-    let platform = match platform.as_str() {
-        "gcp-tdx" => Platform::GcpTdx,
-        "gcp-sev-snp" => Platform::GcpSevSnp,
-        "azure-tdx" => Platform::AzureTdx,
-        "azure-sev-snp" => Platform::AzureSevSnp,
-        _ => return Err(eyre::eyre!(USAGE)),
-    };
+    let platform: Platform = platform.parse()?;
     let image = std::fs::read(image)?;
     // Of the disk, its partition table only: its first 34 sectors.
     let mut table = Vec::new();

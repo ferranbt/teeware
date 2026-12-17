@@ -33,6 +33,8 @@ pub enum Error {
     NotAPartitionTable,
     #[error("not an EFI binary: its {0} cannot be read")]
     NotAnEfiBinary(&'static str),
+    #[error("not a platform: {0}")]
+    UnknownPlatform(String),
 }
 
 /// Hash algorithms, as the TPM names them (`TPM_ALG_ID`).
@@ -280,9 +282,9 @@ pub fn signatures(lists: &[u8]) -> Result<Vec<&[u8]>, Error> {
     Ok(signatures)
 }
 
-/// PCR 7 of a machine, as the specification has the firmware extend it: the variables of
-/// Secure Boot, then of `db` each signature that let a binary start, then what shim says of
-/// what it let start.
+/// PCR 7 of a machine in SHA-256, as the specification has the firmware extend it: the
+/// variables of Secure Boot, then of `db` each signature that let a binary start, then what
+/// shim says of what it let start.
 ///
 /// `loader` is what the firmware starts before the image, if anything: it is read only if
 /// it is shim.
@@ -529,10 +531,40 @@ pub enum Platform {
     AzureTdx,
     /// A confidential VM of Azure, under SEV-SNP.
     AzureSevSnp,
+    /// An instance of AWS with a NitroTPM, under SEV-SNP.
+    AwsSevSnp,
+}
+
+impl Platform {
+    /// The hash its PCRs are attested in: SHA-384 in a NitroTPM's document, SHA-256 in the
+    /// quote of any other vTPM.
+    fn algorithm(self) -> u16 {
+        match self {
+            Platform::AwsSevSnp => algorithms::SHA384,
+            _ => algorithms::SHA256,
+        }
+    }
+}
+
+/// From its name: `gcp-tdx`, `gcp-sev-snp`, `azure-tdx`, `azure-sev-snp` or `aws-sev-snp`.
+impl std::str::FromStr for Platform {
+    type Err = Error;
+
+    fn from_str(name: &str) -> Result<Self, Error> {
+        match name {
+            "gcp-tdx" => Ok(Platform::GcpTdx),
+            "gcp-sev-snp" => Ok(Platform::GcpSevSnp),
+            "azure-tdx" => Ok(Platform::AzureTdx),
+            "azure-sev-snp" => Ok(Platform::AzureSevSnp),
+            "aws-sev-snp" => Ok(Platform::AwsSevSnp),
+            _ => Err(Error::UnknownPlatform(name.to_string())),
+        }
+    }
 }
 
 /// The registers of a machine that can be said before it boots, by number: the PCRs of its
-/// vTPM in SHA-256, and the RTMRs of its trust domain. One that is not here cannot be said.
+/// vTPM in SHA-256, or on AWS in SHA-384, and the RTMRs of its trust domain. One that is not
+/// here cannot be said.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Measurements {
     pub pcrs: BTreeMap<u32, Vec<u8>>,
@@ -542,10 +574,10 @@ pub struct Measurements {
 /// The registers `boot` will have on `platform`.
 pub fn measurements(platform: Platform, boot: &Boot) -> Result<Measurements, Error> {
     let Logs { tpm, trust_domain } = predict(platform, boot)?;
-    let mut pcrs = tpm.replay(algorithms::SHA256);
+    let mut pcrs = tpm.replay(platform.algorithm());
     // After what the stub extends of the image, systemd extends each phase it reaches,
     // which no log of the boot has.
-    let mut pcr11 = Register::new(algorithms::SHA256);
+    let mut pcr11 = Register::new(platform.algorithm());
     if let Some(value) = pcrs.remove(&11) {
         pcr11.value = value;
     }
@@ -564,7 +596,7 @@ pub fn measurements(platform: Platform, boot: &Boot) -> Result<Measurements, Err
 /// The logs a boot is predicted to have: see [`predict`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Logs {
-    /// That of its vTPM, in SHA-256.
+    /// That of its vTPM, in the hash of [`Measurements::pcrs`].
     pub tpm: EventLog,
     /// That of its trust domain, in SHA-384, where RTMR 0 is register 1. Empty where it has
     /// none, or none of its registers can be said.
@@ -673,27 +705,27 @@ pub fn predict(platform: Platform, boot: &Boot) -> Result<Logs, Error> {
             });
         }
     };
-    let (sha256, sha384) = (algorithms::SHA256, algorithms::SHA384);
+    let (bank, sha384) = (platform.algorithm(), algorithms::SHA384);
     if platform == Platform::GcpTdx {
         // Google's firmware for trust domains has in PCR 2, and in RTMR 1, what the
         // specification has in PCRs 4 and 5.
         let pcr2: Vec<_> = [separator, table].into_iter().chain(started).collect();
-        extend(&mut tpm, 2, sha256, &pcr2);
+        extend(&mut tpm, 2, bank, &pcr2);
         let rtmr1 = [&[calling][..], &pcr2, &handed_over].concat();
         extend(&mut trust_domain, 2, sha384, &rtmr1);
         // Of them its vTPM is left with only what the firmware says of itself.
-        extend(&mut tpm, 4, sha256, &[calling, separator]);
+        extend(&mut tpm, 4, bank, &[calling, separator]);
         extend(
             &mut tpm,
             5,
-            sha256,
+            bank,
             &[separator, handed_over[0], handed_over[1]],
         );
     } else {
         let pcr4: Vec<_> = [calling, separator].into_iter().chain(started).collect();
-        extend(&mut tpm, 4, sha256, &pcr4);
+        extend(&mut tpm, 4, bank, &pcr4);
         let pcr5 = [separator, table, handed_over[0], handed_over[1]];
-        extend(&mut tpm, 5, sha256, &pcr5);
+        extend(&mut tpm, 5, bank, &pcr5);
     }
     if let Some(secure_boot) = &boot.secure_boot {
         let events = secure_boot_events(secure_boot, boot.loader)?;
@@ -701,13 +733,13 @@ pub fn predict(platform: Platform, boot: &Boot) -> Result<Logs, Error> {
             .iter()
             .map(|(kind, hashed)| (*kind, &hashed[..]))
             .collect();
-        extend(&mut tpm, 7, sha256, &events);
+        extend(&mut tpm, 7, bank, &events);
     }
     // What the stub extends of the image.
     if platform == Platform::GcpTdx && boot.stub == Stub::V259 {
         extend(&mut trust_domain, 3, sha384, &sections);
     }
-    extend(&mut tpm, 11, sha256, &sections);
+    extend(&mut tpm, 11, bank, &sections);
     let log = |events| EventLog { events };
     Ok(Logs {
         tpm: log(tpm),
@@ -848,11 +880,12 @@ mod tests {
         },
     ];
 
-    const PLATFORMS: [(&str, Platform); 4] = [
-        ("gcp-tdx", Platform::GcpTdx),
-        ("gcp-sev-snp", Platform::GcpSevSnp),
-        ("azure-tdx", Platform::AzureTdx),
-        ("azure-sev-snp", Platform::AzureSevSnp),
+    const PLATFORMS: [&str; 5] = [
+        "gcp-tdx",
+        "gcp-sev-snp",
+        "azure-tdx",
+        "azure-sev-snp",
+        "aws-sev-snp",
     ];
 
     /// A boot the recorder wrote: an image on a platform, and the folder of its files.
@@ -899,18 +932,18 @@ mod tests {
         let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
         let mut boots = Vec::new();
         for image in &IMAGES {
-            for (name, platform) in PLATFORMS {
+            for name in PLATFORMS {
                 let dir = testdata.join(image.name).join(name);
                 if dir.exists() {
                     boots.push(Recorded {
                         image,
-                        platform,
+                        platform: name.parse().unwrap(),
                         dir,
                     });
                 }
             }
         }
-        assert_eq!(boots.len(), 10);
+        assert_eq!(boots.len(), 11);
         boots
     }
 
@@ -1005,7 +1038,7 @@ mod tests {
     fn a_log_replays_into_its_registers() -> eyre::Result<()> {
         for boot in boots() {
             // The PCRs of the firmware and of what it started: nothing extends them after.
-            let replayed = boot.log().replay(algorithms::SHA256);
+            let replayed = boot.log().replay(boot.platform.algorithm());
             for pcr in 0..8 {
                 let recorded = boot.file(&format!("pcrs/{pcr}"));
                 assert_eq!(replayed.get(&pcr), Some(&recorded), "{boot}: PCR {pcr}");

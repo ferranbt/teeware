@@ -6,7 +6,7 @@
 //! ```
 
 use std::{fs, path::Path};
-use teeware_measure::algorithms;
+use teeware_measure::{algorithms, Platform};
 use teeware_test_support::RemoteProxy;
 use teeware_tsm_configfs::{RemoteFs, TsmClient};
 use teeware_tss_client::{SshTransport, TssClient};
@@ -33,7 +33,8 @@ const IMAGES: [Image; 4] = [
         uki: "/boot/EFI/BOOT/BOOTX64.EFI",
         loader: None,
     },
-    // Ubuntu's image on Google Cloud, made to boot a unified kernel image: `terraform`.
+    // Ubuntu's image on Google Cloud and AWS, made to boot a unified kernel image:
+    // `terraform` and `terraform/aws`.
     Image {
         name: "ubuntu",
         uki: "/boot/efi/EFI/Linux/teeware.efi",
@@ -99,9 +100,14 @@ fn main() -> eyre::Result<()> {
         }
     }
 
+    // In the hash the PCRs are attested in there: a NitroTPM's document has SHA-384.
+    let algorithm = match platform.parse()? {
+        Platform::AwsSevSnp => algorithms::SHA384,
+        _ => algorithms::SHA256,
+    };
     let mut tpm = TssClient::new(SshTransport::connect(host)?);
     for pcr in 0..24 {
-        let [(_, value)] = &tpm.pcr_read(algorithms::SHA256, &[pcr])?[..] else {
+        let [(_, value)] = &tpm.pcr_read(algorithm, &[pcr])?[..] else {
             eyre::bail!("no PCR {pcr}");
         };
         fs::write(dir.join("pcrs").join(pcr.to_string()), value)?;
