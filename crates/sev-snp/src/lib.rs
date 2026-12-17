@@ -20,7 +20,9 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ring::signature::{UnparsedPublicKey, ECDSA_P384_SHA384_FIXED, RSA_PSS_2048_8192_SHA384};
+use p384::ecdsa::signature::Verifier;
+use rsa::pkcs1::DecodeRsaPublicKey;
+use sha2::Sha384;
 use x509_parser::prelude::{ASN1Time, FromDer, X509Certificate};
 
 /// AMD's root for the Milan family of processors (ARK), DER.
@@ -76,11 +78,13 @@ pub struct Report {
     pub host_data: [u8; 32],
     /// The versions the report is signed for.
     pub reported_tcb: Tcb,
+    /// Which guest, for as long as it runs (`REPORT_ID`).
+    pub report_id: [u8; 32],
     /// Which chip.
     pub chip_id: [u8; 64],
     /// Which key signed it (`SIGNING_KEY`): 0 is the VCEK.
     signing_key: u32,
-    /// What is signed, and the signature as ring takes it: r then s, big-endian.
+    /// What is signed, and the signature: r then s, big-endian.
     signed: Vec<u8>,
     signature: Vec<u8>,
 }
@@ -117,11 +121,18 @@ impl Report {
                 snp: tcb[6],
                 microcode: tcb[7],
             },
+            report_id: report[0x140..0x160].try_into().unwrap(),
             chip_id: report[0x1a0..0x1e0].try_into().unwrap(),
             signing_key: (u32_at(0x48) >> 2) & 0b111,
             signed: report[..SIGNED].to_vec(),
             signature: number(SIGNED).chain(number(SIGNED + 72)).collect(),
         })
+    }
+
+    /// What the chip signed: the report as it was read, without its signature. For who
+    /// verifies elsewhere what was verified here, as a zkVM's program does for a contract.
+    pub fn signed(&self) -> &[u8] {
+        &self.signed
     }
 
     /// Checks that this is the report of a guest on a genuine AMD processor, one that
@@ -169,10 +180,15 @@ impl Report {
         if self.signing_key != 0 {
             return Err(Error::NotByVcek);
         }
+        // ECDSA on P-384 with SHA-384.
+        let not_signed = Error::NotSigned("report", "VCEK");
         let key = &vcek.public_key().subject_public_key.data;
-        UnparsedPublicKey::new(&ECDSA_P384_SHA384_FIXED, key)
-            .verify(&self.signed, &self.signature)
-            .map_err(|_| Error::NotSigned("report", "VCEK"))?;
+        let key =
+            p384::ecdsa::VerifyingKey::from_sec1_bytes(key).map_err(|_| not_signed.clone())?;
+        let signature =
+            p384::ecdsa::Signature::from_slice(&self.signature).map_err(|_| not_signed.clone())?;
+        key.verify(&self.signed, &signature)
+            .map_err(|_| not_signed)?;
 
         // Bit 19 of the policy: debugging is allowed.
         if self.policy & (1 << 19) != 0 {
@@ -252,11 +268,11 @@ fn certificate<'a>(
 /// Whether `issuer`'s key signed `certificate`: AMD's sign with RSA-PSS and SHA-384.
 fn signed_by(certificate: &X509Certificate, issuer: &X509Certificate) -> Result<(), ()> {
     let key = &issuer.public_key().subject_public_key.data;
-    UnparsedPublicKey::new(&RSA_PSS_2048_8192_SHA384, key)
-        .verify(
-            certificate.tbs_certificate.as_ref(),
-            &certificate.signature_value.data,
-        )
+    let key = rsa::RsaPublicKey::from_pkcs1_der(key).map_err(|_| ())?;
+    let signature = &certificate.signature_value.data;
+    let signature = rsa::pss::Signature::try_from(&signature[..]).map_err(|_| ())?;
+    rsa::pss::VerifyingKey::<Sha384>::new(key)
+        .verify(certificate.tbs_certificate.as_ref(), &signature)
         .map_err(|_| ())
 }
 
@@ -287,6 +303,9 @@ mod tests {
         // It is for what was asked, of a guest that was launched from something.
         assert_eq!(report.report_data, [0x42; 64]);
         assert_ne!(report.measurement, [0; 48]);
+        assert_ne!(report.report_id, [0; 32]);
+        // What was signed is the report up to its signature.
+        assert_eq!(report.signed(), &bytes[..0x2a0]);
 
         // Not a report that differs in one bit, wherever it is.
         for at in [0x08, 0x50, 0x90, 0x180, 0x1a0, 0x2a0] {

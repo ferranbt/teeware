@@ -11,7 +11,11 @@ exclude = ["testdata"]
 
 [dependencies]
 thiserror.workspace = true
-ring = "0.17"
+# RustCrypto, not ring: this crate also runs inside a zkVM, which builds only pure Rust.
+p384 = { version = "0.13", default-features = false, features = ["ecdsa"] }
+# Without `std`: that would bring in the system's random numbers, which a zkVM has none of.
+rsa = { version = "0.9", default-features = false }
+sha2 = { version = "0.10", default-features = false }
 x509-parser = "0.17.0"
 
 [dev-dependencies]
