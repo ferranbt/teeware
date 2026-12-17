@@ -223,6 +223,16 @@ impl RemoteProxy {
         Ok(data)
     }
 
+    /// Read the first `size` bytes of a file
+    pub fn read_start<P: AsRef<Path>>(&self, path: P, size: usize) -> Result<Vec<u8>> {
+        let path = path.as_ref().to_string_lossy();
+        let output =
+            self.execute_command(&format!("head -c {size} '{path}' | base64 -w 0; echo"))?;
+        BASE64_STANDARD
+            .decode(output.trim())
+            .map_err(|e| ProxyError::SshCommand(format!("base64 decode failed: {e}")))
+    }
+
     /// Remove a file or directory
     pub fn remove<P: AsRef<Path>>(&self, path: P) -> Result<()> {
         let path_str = path.as_ref().to_string_lossy();

@@ -12,6 +12,7 @@ exclude = ["testdata"]
 [dependencies]
 thiserror.workspace = true
 ring = "0.17"
+binrw = "0.15"
 
 [dev-dependencies]
 eyre.workspace = true
