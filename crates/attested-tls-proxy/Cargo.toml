@@ -17,7 +17,7 @@ clap = { version = "4", features = ["derive"] }
 eyre = "0.6"
 hex = "0.4"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-teeware-attested-tls = { path = "../attested-tls", version = "0.2.0" }
+teeware-attested-tls.workspace = true
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 
