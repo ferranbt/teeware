@@ -20,9 +20,9 @@ struct Image {
     loader: Option<&'static str>,
 }
 
-const IMAGES: [Image; 5] = [
-    // Built by mkosi from the folder `images/mkosi`, booted by `terraform/image`: see the
-    // justfile for what tells the three apart.
+const IMAGES: [Image; 4] = [
+    // Built by mkosi from the folder `images/mkosi`, booted by `terraform/image` or
+    // `terraform/azure-image`: the same image, with Secure Boot on and off.
     Image {
         name: "mkosi",
         uki: "/boot/EFI/BOOT/BOOTX64.EFI",
@@ -32,12 +32,6 @@ const IMAGES: [Image; 5] = [
         name: "mkosi-no-secure-boot",
         uki: "/boot/EFI/BOOT/BOOTX64.EFI",
         loader: None,
-    },
-    // The same with its profile `systemd-boot`.
-    Image {
-        name: "mkosi-systemd-boot",
-        uki: "/boot/EFI/Linux/*.efi",
-        loader: Some("/boot/EFI/BOOT/BOOTX64.EFI"),
     },
     // Ubuntu's image on Google Cloud, made to boot a unified kernel image: `terraform`.
     Image {

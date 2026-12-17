@@ -2,8 +2,9 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ring::digest::{digest, SHA256};
-use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_FIXED};
+use p256::ecdsa::signature::Verifier;
+use p256::ecdsa::{Signature, VerifyingKey};
+use sha2::{Digest, Sha256};
 use x509_parser::prelude::{ASN1Time, FromDer, X509Certificate};
 
 use crate::{Error, Quote};
@@ -34,12 +35,9 @@ impl Quote {
 
         // The report's data is the hash of the attestation key and the authentication data,
         // then zeros.
-        let hash = digest(
-            &SHA256,
-            &[&data.attestation_key[..], &data.qe_auth_data].concat(),
-        );
+        let hash = Sha256::digest([&data.attestation_key[..], &data.qe_auth_data].concat());
         let (hashed, rest) = data.qe_report.report_data.split_at(32);
-        if hashed != hash.as_ref() || rest != [0; 32] {
+        if hashed != hash.as_slice() || rest != [0; 32] {
             return Err(Error::QeReportData);
         }
 
@@ -51,7 +49,19 @@ impl Quote {
 
 /// An ECDSA signature with P-256 and SHA-256, `r` and `s`, by the point `key`.
 pub(crate) fn verify(key: &[u8], message: &[u8], signature: &[u8; 64]) -> Result<(), ()> {
-    UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, key)
+    let signature = Signature::from_slice(signature).map_err(|_| ())?;
+    verify_with(key, message, &signature)
+}
+
+/// The same, with the signature as certificates and revocation lists carry it: DER.
+pub(crate) fn verify_der(key: &[u8], message: &[u8], signature: &[u8]) -> Result<(), ()> {
+    let signature = Signature::from_der(signature).map_err(|_| ())?;
+    verify_with(key, message, &signature)
+}
+
+fn verify_with(key: &[u8], message: &[u8], signature: &Signature) -> Result<(), ()> {
+    VerifyingKey::from_sec1_bytes(key)
+        .map_err(|_| ())?
         .verify(message, signature)
         .map_err(|_| ())
 }
@@ -91,9 +101,12 @@ pub(crate) fn verify_chain(chain: &[Vec<u8>], now: SystemTime) -> Result<Vec<u8>
         if certificate.issuer().as_raw() != issuer.subject().as_raw() || !issuer.is_ca() {
             return Err(Error::CertificateIssuer(i));
         }
-        certificate
-            .verify_signature(Some(issuer.public_key()))
-            .map_err(|_| Error::CertificateSignature(i))?;
+        verify_der(
+            &issuer.public_key().subject_public_key.data,
+            certificate.tbs_certificate.as_ref(),
+            &certificate.signature_value.data,
+        )
+        .map_err(|()| Error::CertificateSignature(i))?;
     }
     Ok(certificates[0]
         .public_key()

@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        platform: [gcp-tdx, gcp-sev-snp, azure-tdx, azure-sev-snp]
+        platform: [gcp-tdx, gcp-sev-snp, azure-tdx, azure-sev-snp, aws-sev-snp]
     env:
       TEEWARE_PLATFORM: ${{ matrix.platform }}
     steps:
@@ -19,3 +19,17 @@ jobs:
           lfs: true
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
+
+  # Verify SNP compiles for zkevm
+  zkvm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Install the SP1 toolchain
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          curl -sSL https://sp1up.succinct.xyz | bash
+          ~/.sp1/bin/sp1up --version v6.10.0
+      - run: cargo +succinct check -p teeware-sev-snp -p teeware-dcap --target riscv64im-succinct-zkvm-elf --locked

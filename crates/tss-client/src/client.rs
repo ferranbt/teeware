@@ -1,7 +1,7 @@
 use crate::primitives::{
-    self, AuthCommand, CapabilitiesResponse, CreatePrimaryParameters, Empty, NvPublic,
-    NvReadParameters, NvReadPublicResponse, PcrReadResponse, Quote, QuoteParameters,
-    ResponseHeader, Scheme, SensitiveCreate, TaggedDigest,
+    self, AuthCommand, CapabilitiesResponse, CreatePrimaryParameters, Empty,
+    NvDefineSpaceParameters, NvPublic, NvReadParameters, NvReadPublicResponse, NvWriteParameters,
+    PcrReadResponse, Quote, QuoteParameters, ResponseHeader, Scheme, SensitiveCreate, TaggedDigest,
 };
 use crate::{ensure, Error, PcrSelection, Result};
 use teeware_tss_serde::{Tpm2b, Tpm2bOf, TssDeserialize, TssReader, TssSerialize};
@@ -158,6 +158,55 @@ where
             data.extend_from_slice(&chunk.0);
         }
         Ok(data)
+    }
+
+    /// Makes the NV index that `public` describes, in the owner's name, with an empty password.
+    /// It stays until [`Self::nv_undefine_space`].
+    pub fn nv_define_space(&mut self, public: NvPublic) -> Result<()> {
+        let parameters = NvDefineSpaceParameters {
+            auth: Tpm2b::default(),
+            public: Tpm2bOf(public),
+        };
+        let _: (_, Empty) = self.run_authorized(
+            primitives::commands::NV_DEFINE_SPACE,
+            &[primitives::handles::OWNER],
+            1,
+            parameters,
+            0,
+        )?;
+        Ok(())
+    }
+
+    /// Writes `data` at the start of an NV index, authorized as in [`Self::nv_read`].
+    pub fn nv_write(&mut self, auth_handle: u32, index: u32, data: &[u8]) -> Result<()> {
+        /// No TPM's limit for one write is below this (`TPM_PT_NV_BUFFER_MAX`).
+        const CHUNK: usize = 512;
+        for (i, chunk) in data.chunks(CHUNK).enumerate() {
+            let parameters = NvWriteParameters {
+                data: chunk.into(),
+                offset: (i * CHUNK) as u16,
+            };
+            let _: (_, Empty) = self.run_authorized(
+                primitives::commands::NV_WRITE,
+                &[auth_handle, index],
+                1,
+                parameters,
+                0,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Removes an NV index that [`Self::nv_define_space`] made.
+    pub fn nv_undefine_space(&mut self, index: u32) -> Result<()> {
+        let _: (_, Empty) = self.run_authorized(
+            primitives::commands::NV_UNDEFINE_SPACE,
+            &[primitives::handles::OWNER, index],
+            1,
+            (),
+            0,
+        )?;
+        Ok(())
     }
 
     /// Creates the primary key that `template` (a `TPMT_PUBLIC`, encoded: see

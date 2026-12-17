@@ -4,7 +4,8 @@
 //! launched from, the policy it runs under, the versions of the firmware, and 64 bytes of
 //! the guest's own. The firmware signs it with a key of that chip at those versions (the
 //! VCEK), which AMD certifies: AMD's root (ARK) signs the key of the processor family
-//! (ASK), which signs the VCEK's certificate.
+//! (ASK), which signs the VCEK's certificate. A cloud may have its chips sign with a key of
+//! its own instead (the VLEK), which AMD certifies the same way, as AWS does.
 //!
 //! ```no_run
 //! use teeware_sev_snp::{Certificates, Report};
@@ -20,11 +21,16 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ring::signature::{UnparsedPublicKey, ECDSA_P384_SHA384_FIXED, RSA_PSS_2048_8192_SHA384};
+use p384::ecdsa::signature::Verifier;
+use rsa::pkcs1::DecodeRsaPublicKey;
+use sha2::Sha384;
 use x509_parser::prelude::{ASN1Time, FromDer, X509Certificate};
 
 /// AMD's root for the Milan family of processors (ARK), DER.
 pub const ARK_MILAN: &[u8] = include_bytes!("fixtures/ark_milan.der");
+
+/// What signs the keys of clouds (VLEK) for that family (ASVK), DER.
+const ASVK_MILAN: &[u8] = include_bytes!("fixtures/asvk_milan.der");
 
 /// Why a report was not read, or does not verify.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -41,10 +47,10 @@ pub enum Error {
     NotValid(&'static str),
     #[error("the {0} is not signed by the {1}")]
     NotSigned(&'static str, &'static str),
-    #[error("the VCEK is of another {0} than the report says")]
-    OtherVcek(&'static str),
-    #[error("the report is not signed by the chip's own key, the VCEK")]
-    NotByVcek,
+    #[error("the signing key is of another {0} than the report says")]
+    OtherSigner(&'static str),
+    #[error("the report is signed by neither a chip's key nor a cloud's")]
+    UnknownSigner,
     #[error("the guest can be debugged")]
     Debug,
 }
@@ -76,11 +82,13 @@ pub struct Report {
     pub host_data: [u8; 32],
     /// The versions the report is signed for.
     pub reported_tcb: Tcb,
+    /// Which guest, for as long as it runs (`REPORT_ID`).
+    pub report_id: [u8; 32],
     /// Which chip.
     pub chip_id: [u8; 64],
-    /// Which key signed it (`SIGNING_KEY`): 0 is the VCEK.
+    /// Which key signed it (`SIGNING_KEY`): 0 is the VCEK, 1 the VLEK.
     signing_key: u32,
-    /// What is signed, and the signature as ring takes it: r then s, big-endian.
+    /// What is signed, and the signature: r then s, big-endian.
     signed: Vec<u8>,
     signature: Vec<u8>,
 }
@@ -117,6 +125,7 @@ impl Report {
                 snp: tcb[6],
                 microcode: tcb[7],
             },
+            report_id: report[0x140..0x160].try_into().unwrap(),
             chip_id: report[0x1a0..0x1e0].try_into().unwrap(),
             signing_key: (u32_at(0x48) >> 2) & 0b111,
             signed: report[..SIGNED].to_vec(),
@@ -124,12 +133,20 @@ impl Report {
         })
     }
 
+    /// What the chip signed: the report as it was read, without its signature. For who
+    /// verifies elsewhere what was verified here, as a zkVM's program does for a contract.
+    pub fn signed(&self) -> &[u8] {
+        &self.signed
+    }
+
     /// Checks that this is the report of a guest on a genuine AMD processor, one that
     /// cannot be debugged, at the time `now`:
     ///
-    /// - the root is AMD's, it signed the family's certificate, which signed the VCEK's, and
+    /// - the root is AMD's, it signed the family's certificate, which signed that of the
+    ///   signing key, and
     ///   all are valid at `now`;
-    /// - the VCEK is of the chip and the versions the report says, and signed the report;
+    /// - the signing key is of the versions the report says, and of its chip unless it is a
+    ///   cloud's, and signed the report;
     /// - the guest's policy does not allow debugging.
     ///
     /// What the guest was launched from, what it put in the report and whether the versions
@@ -140,18 +157,24 @@ impl Report {
         }
         let ark = certificate(&certificates.ark, "ARK", now)?;
         let ask = certificate(&certificates.ask, "ASK", now)?;
-        let vcek = certificate(&certificates.vcek, "VCEK", now)?;
+        let signer = certificate(&certificates.signer, "signing key", now)?;
         signed_by(&ask, &ark).map_err(|_| Error::NotSigned("ASK", "ARK"))?;
-        signed_by(&vcek, &ask).map_err(|_| Error::NotSigned("VCEK", "ASK"))?;
+        signed_by(&signer, &ask).map_err(|_| Error::NotSigned("signing key", "ASK"))?;
 
         // What AMD wrote in the certificate of the key: the chip, and each version.
         let said = |oid: &str| {
-            let mut extensions = vcek.extensions().iter();
+            let mut extensions = signer.extensions().iter();
             let extension = extensions.find(|extension| extension.oid.to_id_string() == oid);
             extension.map(|extension| extension.value)
         };
-        if said("1.3.6.1.4.1.3704.1.4") != Some(&self.chip_id) {
-            return Err(Error::OtherVcek("chip"));
+        let chip = match self.signing_key {
+            0 => Some(&self.chip_id[..]),
+            // A cloud's key is of no one chip, and its certificate names none.
+            1 => None,
+            _ => return Err(Error::UnknownSigner),
+        };
+        if said("1.3.6.1.4.1.3704.1.4") != chip {
+            return Err(Error::OtherSigner("chip"));
         }
         let tcb = self.reported_tcb;
         for (oid, version) in [
@@ -162,17 +185,19 @@ impl Report {
         ] {
             // An integer, DER: its last byte is the version.
             if said(oid).and_then(|value| value.last()) != Some(&version) {
-                return Err(Error::OtherVcek("version"));
+                return Err(Error::OtherSigner("version"));
             }
         }
 
-        if self.signing_key != 0 {
-            return Err(Error::NotByVcek);
-        }
-        let key = &vcek.public_key().subject_public_key.data;
-        UnparsedPublicKey::new(&ECDSA_P384_SHA384_FIXED, key)
-            .verify(&self.signed, &self.signature)
-            .map_err(|_| Error::NotSigned("report", "VCEK"))?;
+        // ECDSA on P-384 with SHA-384.
+        let not_signed = Error::NotSigned("report", "signing key");
+        let key = &signer.public_key().subject_public_key.data;
+        let key =
+            p384::ecdsa::VerifyingKey::from_sec1_bytes(key).map_err(|_| not_signed.clone())?;
+        let signature =
+            p384::ecdsa::Signature::from_slice(&self.signature).map_err(|_| not_signed.clone())?;
+        key.verify(&self.signed, &signature)
+            .map_err(|_| not_signed)?;
 
         // Bit 19 of the policy: debugging is allowed.
         if self.policy & (1 << 19) != 0 {
@@ -185,9 +210,10 @@ impl Report {
 /// The certificates a report is verified with, DER.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Certificates {
-    /// Of the key that signs reports: of one chip, at one set of versions.
-    pub vcek: Vec<u8>,
-    /// Of the key of the processor family, which signs those.
+    /// Of the key that signs reports: of one chip (VCEK) or one cloud (VLEK), at one set of
+    /// versions.
+    pub signer: Vec<u8>,
+    /// Of the key of the processor family, which signs those (ASK, or ASVK for a VLEK).
     pub ask: Vec<u8>,
     /// AMD's root for the family.
     pub ark: Vec<u8>,
@@ -196,10 +222,17 @@ pub struct Certificates {
 impl Certificates {
     /// Reads the table the host gives a guest with its report: what the kernel has in
     /// `auxblob`, next to the report. Each entry is what it is, a GUID, and where.
+    ///
+    /// With a cloud's key (VLEK) the host gives no more than that key's certificate: the two
+    /// above it are this crate's own.
     pub fn parse_table(table: &[u8]) -> Result<Self, Error> {
         const VCEK: [u8; 16] = [
             0x63, 0xda, 0x75, 0x8d, 0xe6, 0x64, 0x45, 0x64, 0xad, 0xc5, 0xf4, 0xb9, 0x3b, 0xe8,
             0xac, 0xcd,
+        ];
+        const VLEK: [u8; 16] = [
+            0xa8, 0x07, 0x4b, 0xc2, 0xa2, 0x5a, 0x48, 0x3e, 0xaa, 0xe6, 0x39, 0xc0, 0x45, 0xa0,
+            0xb8, 0xa1,
         ];
         const ASK: [u8; 16] = [
             0x4a, 0xb7, 0xb3, 0x79, 0xbb, 0xac, 0x4f, 0xe4, 0xa0, 0x2f, 0x05, 0xae, 0xf3, 0x27,
@@ -223,8 +256,16 @@ impl Certificates {
             }
             Err(Error::CertificateTable(what))
         };
+        // First: the firmware signs with the cloud's key wherever there is one.
+        if let Ok(signer) = find(VLEK, "VLEK") {
+            return Ok(Self {
+                signer,
+                ask: ASVK_MILAN.to_vec(),
+                ark: ARK_MILAN.to_vec(),
+            });
+        }
         Ok(Self {
-            vcek: find(VCEK, "VCEK")?,
+            signer: find(VCEK, "VCEK")?,
             ask: find(ASK, "ASK")?,
             ark: find(ARK, "ARK")?,
         })
@@ -252,11 +293,11 @@ fn certificate<'a>(
 /// Whether `issuer`'s key signed `certificate`: AMD's sign with RSA-PSS and SHA-384.
 fn signed_by(certificate: &X509Certificate, issuer: &X509Certificate) -> Result<(), ()> {
     let key = &issuer.public_key().subject_public_key.data;
-    UnparsedPublicKey::new(&RSA_PSS_2048_8192_SHA384, key)
-        .verify(
-            certificate.tbs_certificate.as_ref(),
-            &certificate.signature_value.data,
-        )
+    let key = rsa::RsaPublicKey::from_pkcs1_der(key).map_err(|_| ())?;
+    let signature = &certificate.signature_value.data;
+    let signature = rsa::pss::Signature::try_from(&signature[..]).map_err(|_| ())?;
+    rsa::pss::VerifyingKey::<Sha384>::new(key)
+        .verify(certificate.tbs_certificate.as_ref(), &signature)
         .map_err(|_| ())
 }
 
@@ -287,6 +328,9 @@ mod tests {
         // It is for what was asked, of a guest that was launched from something.
         assert_eq!(report.report_data, [0x42; 64]);
         assert_ne!(report.measurement, [0; 48]);
+        assert_ne!(report.report_id, [0; 32]);
+        // What was signed is the report up to its signature.
+        assert_eq!(report.signed(), &bytes[..0x2a0]);
 
         // Not a report that differs in one bit, wherever it is.
         for at in [0x08, 0x50, 0x90, 0x180, 0x1a0, 0x2a0] {
@@ -315,7 +359,7 @@ mod tests {
         other.ask = other.ark.clone();
         assert_eq!(
             report.verify(&other, now),
-            Err(Error::NotSigned("VCEK", "ASK"))
+            Err(Error::NotSigned("signing key", "ASK"))
         );
         Ok(())
     }

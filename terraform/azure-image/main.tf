@@ -47,7 +47,12 @@ provider "azurerm" {
   subscription_id = var.subscription
   # The shutdown schedule's, and the uploaded disk's.
   resource_providers_to_register = ["Microsoft.DevTestLab", "Microsoft.Storage"]
-  features {}
+  features {
+    # The VM is not one of Terraform's resources: what it leaves goes with the group.
+    resource_group {
+      prevent_deletion_if_contains_resources = false
+    }
+  }
 }
 
 resource "azurerm_resource_group" "tee" {
