@@ -2597,6 +2597,7 @@ dependencies = [
 name = "teeware-measure"
 version = "0.2.1"
 dependencies = [
+ "binrw",
  "eyre",
  "ring",
  "teeware-dcap",

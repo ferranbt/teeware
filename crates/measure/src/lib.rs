@@ -7,32 +7,37 @@
 //! [`EventLog`] reads a log, in the format of the TCG's PC Client Platform Firmware Profile,
 //! and replays it into the value each register should have.
 //!
-//! [`efi_variable`], [`gpt`], [`efi_binary`], [`uki`] and [`kernel_command_line`] go the other
-//! way: from what a machine will boot with, they give what will be hashed, before it boots.
+//! [`efi_variable`] and [`kernel_command_line`], and [`EfiBinary`] and [`PartitionTable`], go
+//! the other way: from what a machine will boot with, they give what will be hashed, before
+//! it boots.
 //! [`Register`] puts those together into the value of a register.
 //!
 //! [`measurements`] does all of it: of a [`Boot`], what a machine boots, it gives the
 //! registers the machine will have on a [`Platform`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Cursor;
 
+use binrw::BinRead;
 use ring::digest;
+
+pub use types::{EfiBinary, PartitionTable};
+
+mod types;
 
 /// Why a log was not read.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
-    #[error("the event log ends before its {0}")]
-    Truncated(&'static str),
-    #[error("not a TCG 2.0 event log: it does not start with its specification event")]
+    #[error("not a TCG 2.0 event log, or one cut short")]
     NotAnEventLog,
     #[error("the event log uses hash algorithm {0:#06x} without saying its size")]
     UnknownAlgorithm(u16),
-    #[error("the disk ends before its {0}")]
-    TruncatedDisk(&'static str),
     #[error("the disk has no GUID partition table")]
     NotAPartitionTable,
-    #[error("not an EFI binary: its {0} cannot be read")]
-    NotAnEfiBinary(&'static str),
+    #[error("not an EFI binary, or one without what is asked of it")]
+    NotAnEfiBinary,
+    #[error("not signature lists, or ones cut short")]
+    NotASignatureList,
     #[error("not a platform: {0}")]
     UnknownPlatform(String),
 }
@@ -104,45 +109,34 @@ impl EventLog {
     /// `/sys/kernel/security/tpm0/binary_bios_measurements`, a trust domain's from
     /// `/sys/firmware/acpi/tables/data/CCEL`. Padding after the last event is ignored.
     pub fn parse(log: &[u8]) -> Result<Self, Error> {
-        let mut reader = Reader(log);
-
-        // The first event is in the older format, with one SHA-1 digest, and says which
-        // algorithms the rest use and how long their digests are.
-        reader.u32("first event")?;
-        reader.u32("first event")?;
-        reader.take(20, "first event")?;
-        let size = reader.u32("first event")? as usize;
-        let mut spec = Reader(reader.take(size, "specification event")?);
-        if spec.take(16, "specification event")? != b"Spec ID Event03\0" {
-            return Err(Error::NotAnEventLog);
-        }
-        // Platform class, version, errata, the size of a pointer.
-        spec.take(8, "specification event")?;
-        let mut sizes = BTreeMap::new();
-        for _ in 0..spec.u32("specification event")? {
-            let algorithm = spec.u16("specification event")?;
-            sizes.insert(algorithm, spec.u16("specification event")? as usize);
-        }
+        let mut reader = Cursor::new(log);
+        // The log says which algorithm it does not know; anything else wrong is the log.
+        let unreadable = |error: binrw::Error| match error.custom_err::<Error>() {
+            Some(error) => error.clone(),
+            None => Error::NotAnEventLog,
+        };
+        // The first event says which algorithms the rest use and how long their digests are.
+        let specification = types::SpecificationEvent::read(&mut reader).map_err(unreadable)?;
 
         let mut events = Vec::new();
         // What is left once the log ends is all zeros or all ones.
-        while reader.0.iter().any(|byte| *byte != 0) && reader.0.iter().any(|byte| *byte != 0xff) {
-            let register = reader.u32("event")?;
-            let kind = reader.u32("event")?;
-            let mut digests = Vec::new();
-            for _ in 0..reader.u32("event's digests")? {
-                let algorithm = reader.u16("event's digests")?;
-                let size = *sizes
-                    .get(&algorithm)
-                    .ok_or(Error::UnknownAlgorithm(algorithm))?;
-                digests.push((algorithm, reader.take(size, "event's digests")?.to_vec()));
-            }
-            let size = reader.u32("event's data")? as usize;
+        while !log[reader.position() as usize..]
+            .iter()
+            .all(|byte| *byte == 0)
+            && !log[reader.position() as usize..]
+                .iter()
+                .all(|byte| *byte == 0xff)
+        {
+            let sizes = specification.sizes.clone();
+            let event = types::Event::read_args(&mut reader, (sizes,)).map_err(unreadable)?;
+            let digests = event.digests.into_iter();
             events.push(Event {
-                register,
-                kind,
-                digests,
-                data: reader.take(size, "event's data")?.to_vec(),
+                register: event.register,
+                kind: event.kind,
+                digests: digests
+                    .map(|digest| (digest.algorithm, digest.value))
+                    .collect(),
+                data: event.data,
             });
         }
         Ok(Self { events })
@@ -207,7 +201,7 @@ impl Register {
         Self { hash, value }
     }
 
-    /// Extends the hash of `hashed`: of what is predicted, as [`uki`] and the others give it.
+    /// Extends the hash of `hashed`: of what is predicted, as [`EfiBinary::measured_sections`] and the others give it.
     pub fn measure(&mut self, hashed: &[u8]) {
         self.extend(digest::digest(self.hash, hashed).as_ref());
     }
@@ -262,22 +256,12 @@ pub fn efi_variable(guid: &[u8; 16], name: &str, data: &[u8]) -> Vec<u8> {
 
 /// The signatures (`EFI_SIGNATURE_DATA`: the owner, then the certificate or hash) of the
 /// signature lists `lists`, which is what `PK`, `KEK`, `db` and `dbx` hold.
-pub fn signatures(lists: &[u8]) -> Result<Vec<&[u8]>, Error> {
-    let mut lists = Reader(lists);
+pub fn signatures(lists: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
+    let mut reader = Cursor::new(lists);
     let mut signatures = Vec::new();
-    while !lists.0.is_empty() {
-        lists.take(16, "signature list")?;
-        let size = lists.u32("signature list")? as usize;
-        let header = lists.u32("signature list")? as usize;
-        let signature = lists.u32("signature list")? as usize;
-        let rest = size
-            .checked_sub(28)
-            .ok_or(Error::Truncated("signature list"))?;
-        let mut list = Reader(lists.take(rest, "signature list")?);
-        list.take(header, "signature list")?;
-        while signature > 0 && !list.0.is_empty() {
-            signatures.push(list.take(signature, "signature")?);
-        }
+    while (reader.position() as usize) < lists.len() {
+        let list = types::SignatureList::read(&mut reader);
+        signatures.extend(list.map_err(|_| Error::NotASignatureList)?.signatures);
     }
     Ok(signatures)
 }
@@ -288,7 +272,7 @@ pub fn signatures(lists: &[u8]) -> Result<Vec<&[u8]>, Error> {
 ///
 /// `loader` is what the firmware starts before the image, if anything: it is read only if
 /// it is shim.
-pub fn pcr7(secure_boot: &SecureBoot, loader: Option<&[u8]>) -> Result<Vec<u8>, Error> {
+pub fn pcr7(secure_boot: &SecureBoot, loader: Option<&EfiBinary>) -> Result<Vec<u8>, Error> {
     let mut register = Register::new(algorithms::SHA256);
     for (_, hashed) in secure_boot_events(secure_boot, loader)? {
         register.measure(&hashed);
@@ -299,7 +283,7 @@ pub fn pcr7(secure_boot: &SecureBoot, loader: Option<&[u8]>) -> Result<Vec<u8>, 
 /// The events of PCR 7: the kind of each and what is hashed.
 fn secure_boot_events(
     secure_boot: &SecureBoot,
-    loader: Option<&[u8]>,
+    loader: Option<&EfiBinary>,
 ) -> Result<Vec<(u32, Vec<u8>)>, Error> {
     let database = &guids::IMAGE_SECURITY_DATABASE;
     let enabled = [secure_boot.enabled as u8];
@@ -316,147 +300,19 @@ fn secure_boot_events(
         events.push((authority, efi_variable(database, "db", signer)));
     }
     if secure_boot.shim {
-        let shim = loader.ok_or(Error::NotAnEfiBinary("loader"))?;
-        // The revocation level it sets on a machine that has none: of the two it carries,
-        // the previous one. Their places follow a version, from where they are counted.
-        let levels = section(shim, ".sbatlevel")?;
-        let level = 4 + number(levels, 4, 4, "revocation level")?;
-        let level = levels.get(level..).unwrap_or_default();
-        let end = level.iter().position(|byte| *byte == 0);
-        let level = &level[..end.ok_or(Error::NotAnEfiBinary("revocation level"))?];
+        let shim = loader.ok_or(Error::NotAnEfiBinary)?;
         events.push((
             authority,
-            efi_variable(&guids::SHIM_LOCK, "SbatLevel", level),
+            efi_variable(&guids::SHIM_LOCK, "SbatLevel", &shim.sbat_level()?),
         ));
         // The certificate it carries, as a signature of its own.
-        let vendor = section(shim, ".vendor_cert")?;
-        let size = number(vendor, 0, 4, "vendor certificate")?;
-        let start = number(vendor, 8, 4, "vendor certificate")?;
-        let certificate = part(vendor, start, start + size, "vendor certificate")?;
-        let signature = [&guids::SHIM_LOCK, certificate].concat();
+        let signature = [&guids::SHIM_LOCK[..], &shim.vendor_certificate()?].concat();
         events.push((
             authority,
             efi_variable(&guids::SHIM_LOCK, "MokListRT", &signature),
         ));
     }
     Ok(events)
-}
-
-/// What the firmware hashes of the partition table of the disk it boots from
-/// (`UEFI_GPT_DATA`): the event it extends into PCR 5, or 2 on some firmware, and into
-/// RTMR 1, is the hash of this.
-///
-/// `disk` is the start of the disk, up to the end of its partition entries: 34 sectors as
-/// most tools write it.
-pub fn gpt(disk: &[u8]) -> Result<Vec<u8>, Error> {
-    // shortcut: sectors of 512 bytes; take the size as an argument when a disk has 4K ones.
-    const SECTOR: usize = 512;
-    // The size of `EFI_PARTITION_TABLE_HEADER`.
-    const HEADER: usize = 92;
-
-    let header = disk
-        .get(SECTOR..SECTOR + HEADER)
-        .ok_or(Error::TruncatedDisk("partition table header"))?;
-    let entries_at = u64::from_le_bytes(header[72..80].try_into().unwrap());
-    let count = u32::from_le_bytes(header[80..84].try_into().unwrap()) as usize;
-    let size = u32::from_le_bytes(header[84..88].try_into().unwrap()) as usize;
-    if !header.starts_with(b"EFI PART") || size < 16 {
-        return Err(Error::NotAPartitionTable);
-    }
-    let entries = usize::try_from(entries_at)
-        .ok()
-        .and_then(|sector| sector.checked_mul(SECTOR))
-        .and_then(|start| disk.get(start..start.checked_add(count.checked_mul(size)?)?))
-        .ok_or(Error::TruncatedDisk("partition entries"))?;
-
-    // Only the entries in use, which are those that say a type.
-    let used: Vec<&[u8]> = entries
-        .chunks_exact(size)
-        .filter(|entry| entry[..16] != [0; 16])
-        .collect();
-    Ok([header, &(used.len() as u64).to_le_bytes(), &used.concat()].concat())
-}
-
-/// What the firmware hashes of an EFI binary it starts, a boot loader or a kernel (its
-/// Authenticode hash): the event it extends into PCR 4, or 2 on some firmware, and into
-/// RTMR 1, is the hash of this.
-///
-/// It is the file without what signing it changes: its checksum, where its signatures are,
-/// and the signatures.
-pub fn efi_binary(file: &[u8]) -> Result<Vec<u8>, Error> {
-    let pe = number(file, 0x3c, 4, "header")?;
-    let optional = pe + 24;
-    // Where the count of data directories is, which the directories follow: it depends on
-    // whether addresses are of 32 bits or 64.
-    let directories = match number(file, optional, 2, "optional header")? {
-        0x10b => optional + 92,
-        0x20b => optional + 108,
-        _ => return Err(Error::NotAnEfiBinary("optional header")),
-    };
-    let checksum = optional + 64;
-    let headers = number(file, optional + 60, 4, "optional header")?;
-    // The fifth directory says where the signatures are.
-    let signed = number(file, directories, 4, "optional header")? > 4;
-    let signatures = directories + 4 + 4 * 8;
-
-    let mut hashed = part(file, 0, checksum, "headers")?.to_vec();
-    if signed {
-        hashed.extend(part(file, checksum + 4, signatures, "headers")?);
-        hashed.extend(part(file, signatures + 8, headers, "headers")?);
-    } else {
-        hashed.extend(part(file, checksum + 4, headers, "headers")?);
-    }
-
-    // The sections, in the order they are in the file.
-    let mut sections = sections(file)?;
-    sections.sort_by_key(|section| section.start);
-    let mut end = headers;
-    for section in sections {
-        let size = section.size_in_file;
-        hashed.extend(part(file, section.start, section.start + size, "sections")?);
-        end += size;
-    }
-
-    // What is after the sections, but the signatures, which are last.
-    let signatures = match signed {
-        true => number(file, signatures + 4, 4, "optional header")?,
-        false => 0,
-    };
-    if file.len() > end + signatures {
-        hashed.extend(&file[end..file.len() - signatures]);
-    }
-    Ok(hashed)
-}
-
-/// What systemd-stub hashes of the unified kernel image it is, in order: the events it
-/// extends into PCR 11 are the hashes of these. In a trust domain systemd 259 extends RTMR 2
-/// with them as well; systemd 255 does so only if the domain has no TPM.
-///
-/// They are two for each section it knows that the image has: its name, then its contents.
-/// The kernel is the second, the contents of `.linux`. The stub of systemd 255 starts it as
-/// an EFI binary of its own, so there the firmware measures that one as well, as
-/// [`efi_binary`] says; the stub of systemd 259 does not.
-pub fn uki(file: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
-    // The order of systemd-stub 257. `.pcrsig` is not measured: it signs these very values.
-    const ORDER: [&str; 13] = [
-        ".linux", ".osrel", ".cmdline", ".initrd", ".ucode", ".splash", ".dtb", ".uname", ".sbat",
-        ".pcrpkey", ".profile", ".dtbauto", ".hwids",
-    ];
-    let sections = sections(file)?;
-    let mut hashed = Vec::new();
-    for name in ORDER {
-        let named = |section: &&Section| {
-            let name_size = section.name.iter().position(|byte| *byte == 0);
-            &section.name[..name_size.unwrap_or(8)] == name.as_bytes()
-        };
-        let Some(section) = sections.iter().find(named) else {
-            continue;
-        };
-        hashed.push([name.as_bytes(), &[0]].concat());
-        let end = section.start + section.size_in_memory;
-        hashed.push(part(file, section.start, end, "sections")?.to_vec());
-    }
-    Ok(hashed)
 }
 
 /// What the Linux kernel hashes of the command line it is started with: the event it extends
@@ -473,13 +329,13 @@ pub fn kernel_command_line(command_line: &str) -> Vec<u8> {
 #[derive(Debug, Clone, Copy)]
 pub struct Boot<'a> {
     /// The loader the firmware starts before the image, if there is one, such as shim.
-    pub loader: Option<&'a [u8]>,
+    pub loader: Option<&'a EfiBinary<'a>>,
     /// The unified kernel image.
-    pub image: &'a [u8],
+    pub image: &'a EfiBinary<'a>,
     /// The stub the image is made with.
     pub stub: Stub,
-    /// The start of the disk it boots from, as [`gpt`] takes it.
-    pub disk: &'a [u8],
+    /// The partition table of the disk it boots from.
+    pub disk: &'a PartitionTable,
     /// The phases of the boot that systemd has reached, each of which it extends into
     /// PCR 11: [`PHASES`] once the machine is up, none as the kernel starts.
     pub phases: &'a [&'a str],
@@ -676,14 +532,17 @@ pub fn predict(platform: Platform, boot: &Boot) -> Result<Logs, Error> {
         action(b"Exit Boot Services Returned with Success"),
     ];
     let separator = (EV_SEPARATOR, &[0; 4][..]);
-    let table = gpt(boot.disk)?;
+    let table = boot.disk.hashed();
     let table = (EV_EFI_GPT_EVENT, &table[..]);
-    let sections = uki(boot.image)?;
+    let sections = boot.image.measured_sections()?;
     // The EFI binaries started, in order. Of the image the kernel is the first section.
     let kernel = sections.get(1).filter(|_| boot.stub == Stub::V255);
+    let kernel = kernel.map(|kernel| EfiBinary::parse(kernel)).transpose()?;
     let started = boot.loader.into_iter().chain([boot.image]);
-    let started = started.chain(kernel.map(Vec::as_slice));
-    let started: Vec<Vec<u8>> = started.map(efi_binary).collect::<Result<_, _>>()?;
+    let started = started.chain(kernel.as_ref());
+    let started: Vec<Vec<u8>> = started
+        .map(EfiBinary::authenticode)
+        .collect::<Result<_, _>>()?;
     let started = started.iter();
     let started = started.map(|binary| (EV_EFI_BOOT_SERVICES_APPLICATION, &binary[..]));
     let sections: Vec<_> = sections
@@ -745,96 +604,6 @@ pub fn predict(platform: Platform, boot: &Boot) -> Result<Logs, Error> {
         tpm: log(tpm),
         trust_domain: log(trust_domain),
     })
-}
-
-/// A section of an EFI binary: its name, padded with zeros, and where its contents are.
-struct Section {
-    name: [u8; 8],
-    start: usize,
-    size_in_file: usize,
-    size_in_memory: usize,
-}
-
-fn sections(file: &[u8]) -> Result<Vec<Section>, Error> {
-    let pe = number(file, 0x3c, 4, "header")?;
-    if part(file, pe, pe + 4, "header")? != b"PE\0\0" {
-        return Err(Error::NotAnEfiBinary("header"));
-    }
-    let table = pe + 24 + number(file, pe + 20, 2, "header")?;
-    let mut sections = Vec::new();
-    for section in 0..number(file, pe + 6, 2, "header")? {
-        let section = table + 40 * section;
-        sections.push(Section {
-            name: part(file, section, section + 8, "sections")?
-                .try_into()
-                .unwrap(),
-            start: number(file, section + 20, 4, "sections")?,
-            size_in_file: number(file, section + 16, 4, "sections")?,
-            size_in_memory: number(file, section + 8, 4, "sections")?,
-        });
-    }
-    Ok(sections)
-}
-
-/// The contents of the section `name` of an EFI binary. A name of more than eight bytes is
-/// in the string table, which follows the symbols, and the section has its place there.
-fn section<'a>(file: &'a [u8], name: &str) -> Result<&'a [u8], Error> {
-    let pe = number(file, 0x3c, 4, "header")?;
-    let strings = number(file, pe + 12, 4, "header")? + 18 * number(file, pe + 16, 4, "header")?;
-    for section in sections(file)? {
-        let size = section.name.iter().position(|byte| *byte == 0);
-        let mut named = &section.name[..size.unwrap_or(8)];
-        let place = std::str::from_utf8(named).ok();
-        if let Some(place) = place.and_then(|name| name.strip_prefix('/')?.parse::<usize>().ok()) {
-            let long = file.get(strings + place..).unwrap_or_default();
-            named = long.split(|byte| *byte == 0).next().unwrap_or_default();
-        }
-        if named == name.as_bytes() {
-            let end = section.start + section.size_in_memory.min(section.size_in_file);
-            return part(file, section.start, end, "sections");
-        }
-    }
-    Err(Error::NotAnEfiBinary("sections"))
-}
-
-/// The bytes of an EFI binary from `start` up to `end`. `what` names them, for the error.
-fn part<'a>(
-    file: &'a [u8],
-    start: usize,
-    end: usize,
-    what: &'static str,
-) -> Result<&'a [u8], Error> {
-    file.get(start..end).ok_or(Error::NotAnEfiBinary(what))
-}
-
-/// The little-endian number of `size` bytes at `at` of an EFI binary.
-fn number(file: &[u8], at: usize, size: usize, what: &'static str) -> Result<usize, Error> {
-    let mut number = [0; 8];
-    number[..size].copy_from_slice(part(file, at, at + size, what)?);
-    Ok(u64::from_le_bytes(number) as usize)
-}
-
-/// Bytes still to read, little-endian. `what` names the part being read, for the error if it
-/// is cut short.
-struct Reader<'a>(&'a [u8]);
-
-impl<'a> Reader<'a> {
-    fn take(&mut self, size: usize, what: &'static str) -> Result<&'a [u8], Error> {
-        let (taken, rest) = self
-            .0
-            .split_at_checked(size)
-            .ok_or(Error::Truncated(what))?;
-        self.0 = rest;
-        Ok(taken)
-    }
-
-    fn u16(&mut self, what: &'static str) -> Result<u16, Error> {
-        Ok(u16::from_le_bytes(self.take(2, what)?.try_into().unwrap()))
-    }
-
-    fn u32(&mut self, what: &'static str) -> Result<u32, Error> {
-        Ok(u32::from_le_bytes(self.take(4, what)?.try_into().unwrap()))
-    }
 }
 
 #[cfg(test)]
@@ -957,10 +726,13 @@ mod tests {
     fn the_registers_of_a_boot_are_predicted() -> eyre::Result<()> {
         for boot in boots() {
             let (image, disk) = (boot.file("uki.efi"), boot.file("disk"));
+            let (image, disk) = (EfiBinary::parse(&image)?, PartitionTable::parse(&disk)?);
             let loader = std::fs::read(boot.dir.join("loader.efi")).ok();
+            let loader = loader.as_deref().map(EfiBinary::parse).transpose()?;
             let (pk, kek) = (boot.variable(PK), boot.variable(KEK));
             let (db, dbx) = (boot.variable(DB), boot.variable(DBX));
             let signers = signatures(&db)?;
+            let signers: Vec<&[u8]> = signers.iter().map(Vec::as_slice).collect();
             let secure_boot = SecureBoot {
                 enabled: boot.image.secure_boot,
                 pk: &pk,
@@ -971,7 +743,7 @@ mod tests {
                 shim: loader.is_some(),
             };
             let booted = Boot {
-                loader: loader.as_deref(),
+                loader: loader.as_ref(),
                 image: &image,
                 stub: boot.image.stub,
                 disk: &disk,
@@ -1008,6 +780,7 @@ mod tests {
     fn a_boot_that_is_not_the_one_said_is_told_apart() -> eyre::Result<()> {
         for boot in boots().iter().filter(|boot| boot.image.stub == Stub::V255) {
             let (image, disk) = (boot.file("uki.efi"), boot.file("disk"));
+            let (image, disk) = (EfiBinary::parse(&image)?, PartitionTable::parse(&disk)?);
             // Said to start its kernel itself, which it does not.
             let said = Boot {
                 loader: None,
@@ -1093,32 +866,29 @@ mod tests {
     fn what_cannot_be_read_is_refused() -> eyre::Result<()> {
         let boot = &boots()[0];
         let log = boot.file("tpm.log");
-        assert_eq!(
-            EventLog::parse(&log[..40]),
-            Err(Error::Truncated("specification event"))
-        );
+        assert_eq!(EventLog::parse(&log[..40]), Err(Error::NotAnEventLog));
         let mut other = log.clone();
         other[32] ^= 1;
         assert_eq!(EventLog::parse(&other), Err(Error::NotAnEventLog));
         // Cut in the middle of an event.
-        assert!(matches!(
-            EventLog::parse(&log[..log.len() / 2 + 1]),
-            Err(Error::Truncated(_))
-        ));
+        let cut = EventLog::parse(&log[..log.len() / 2 + 1]);
+        assert_eq!(cut, Err(Error::NotAnEventLog));
 
         let disk = boot.file("disk");
-        assert_eq!(
-            gpt(&disk[..1024]),
-            Err(Error::TruncatedDisk("partition entries"))
-        );
-        assert_eq!(gpt(&[0; 34 * 512]), Err(Error::NotAPartitionTable));
+        assert!(PartitionTable::parse(&disk[..1024]).is_err());
+        assert!(PartitionTable::parse(&[0; 34 * 512]).is_err());
 
         let image = boot.file("uki.efi");
-        assert!(efi_binary(&image[..image.len() / 2]).is_err());
-        assert!(efi_binary(&image[2..]).is_err());
+        assert!(EfiBinary::parse(&image[..image.len() / 2])?
+            .authenticode()
+            .is_err());
+        assert!(EfiBinary::parse(&image[2..]).is_err());
 
         let db = boot.variable(DB);
-        assert!(signatures(&db[..db.len() - 1]).is_err());
+        assert_eq!(
+            signatures(&db[..db.len() - 1]),
+            Err(Error::NotASignatureList)
+        );
         Ok(())
     }
 }

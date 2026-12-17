@@ -2,7 +2,9 @@
 
 use std::io::Read;
 
-use teeware_measure::{diff, measurements, predict, Boot, EventLog, Platform, Stub, PHASES};
+use teeware_measure::{
+    diff, measurements, predict, Boot, EfiBinary, EventLog, PartitionTable, Platform, Stub, PHASES,
+};
 
 const USAGE: &str = "usage: predict-measurements \
                      <gcp-tdx|gcp-sev-snp|azure-tdx|azure-sev-snp|aws-sev-snp> \
@@ -25,15 +27,18 @@ fn main() -> eyre::Result<()> {
     };
     let platform: Platform = platform.parse()?;
     let image = std::fs::read(image)?;
+    let image = EfiBinary::parse(&image)?;
     // Of the disk, its partition table only: its first 34 sectors.
     let mut table = Vec::new();
     std::fs::File::open(disk)?
         .take(34 * 512)
         .read_to_end(&mut table)?;
+    let table = PartitionTable::parse(&table)?;
     let shim = shim.first().map(std::fs::read).transpose()?;
+    let shim = shim.as_deref().map(EfiBinary::parse).transpose()?;
 
     let boot = Boot {
-        loader: shim.as_deref(),
+        loader: shim.as_ref(),
         image: &image,
         // Taken to be of a recent systemd.
         stub: Stub::V259,
