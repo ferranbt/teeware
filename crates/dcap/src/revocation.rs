@@ -77,8 +77,12 @@ pub(crate) fn revoked(
         CertificateRevocationList::from_der(crl).map_err(|error| Error::Crl(error.to_string()))?;
     let (_, issuer) =
         X509Certificate::from_der(issuer).map_err(|error| Error::Certificate(error.to_string()))?;
-    crl.verify_signature(issuer.public_key())
-        .map_err(|_| Error::CrlSignature(index))?;
+    crate::verify::verify_der(
+        &issuer.public_key().subject_public_key.data,
+        crl.tbs_cert_list.as_ref(),
+        &crl.signature_value.data,
+    )
+    .map_err(|()| Error::CrlSignature(index))?;
 
     let now = now
         .duration_since(UNIX_EPOCH)

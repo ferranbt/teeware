@@ -32,4 +32,4 @@ jobs:
         run: |
           curl -sSL https://sp1up.succinct.xyz | bash
           ~/.sp1/bin/sp1up --version v6.10.0
-      - run: cargo +succinct check -p teeware-sev-snp --target riscv64im-succinct-zkvm-elf --locked
+      - run: cargo +succinct check -p teeware-sev-snp -p teeware-dcap --target riscv64im-succinct-zkvm-elf --locked
