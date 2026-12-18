@@ -7,6 +7,7 @@
 //!
 //! ```no_run
 //! # async fn example() -> Result<(), teeware_attested_tls::Error> {
+//! use std::sync::Arc;
 //! use std::time::Duration;
 //! use teeware_attested_tls::{AttestedCertificate, AttestedVerifier, KernelReport, Policy};
 //!
@@ -16,10 +17,10 @@
 //! let server = certificate.server_config()?;
 //!
 //! // The client: which TEEs it talks to is its own to say.
-//! let client = AttestedVerifier::new(Policy {
+//! let client = Arc::new(AttestedVerifier::new(Policy {
 //!     mr_td: Some([0; 48]),
 //!     ..Policy::default()
-//! })
+//! }))
 //! .client_config()?;
 //! # Ok(())
 //! # }
@@ -27,6 +28,7 @@
 
 mod types;
 
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -40,6 +42,7 @@ use teeware_dcap::Quote;
 use teeware_pcs_client::PCSClient;
 use teeware_tsm_configfs::{Fs, LocalFs, Provider, TsmClient, TsmError};
 use teeware_tss_client::{DeviceTransport, Transport, TssClient};
+use tokio::sync::watch;
 
 pub use rcgen::KeyPair;
 pub use types::{Certificate, Evidence, Policy, Verified, Written};
@@ -225,6 +228,50 @@ impl AttestedCertificate {
             .with_no_client_auth()
             .with_single_cert(vec![self.certificate.clone()], self.key.clone_key())?)
     }
+
+    /// A server configuration whose certificate is renewed: one for `name` is issued now, and
+    /// another at half of what the last is good for, or a minute after a renewal fails. The
+    /// receiver holds the current one; the future renews for as long as it is run.
+    pub async fn renewing<'a>(
+        name: &str,
+        validity: Duration,
+        attester: &'a impl Attester,
+    ) -> Result<(
+        watch::Receiver<Arc<ServerConfig>>,
+        impl Future<Output = ()> + 'a,
+    )> {
+        const RETRY: Duration = Duration::from_secs(60);
+        async fn issue(
+            name: &str,
+            validity: Duration,
+            attester: &impl Attester,
+        ) -> Result<(Arc<ServerConfig>, Duration)> {
+            let certificate = AttestedCertificate::issue(name, validity, attester).await?;
+            let left = certificate.expires.duration_since(SystemTime::now());
+            let wait = (left.unwrap_or_default() / 2).max(RETRY);
+            Ok((Arc::new(certificate.server_config()?), wait))
+        }
+
+        let (first, mut wait) = issue(name, validity, attester).await?;
+        let (renewed, config) = watch::channel(first);
+        let name = name.to_string();
+        let renew = async move {
+            loop {
+                tokio::time::sleep(wait).await;
+                wait = match issue(&name, validity, attester).await {
+                    Ok((config, wait)) => {
+                        renewed.send_replace(config);
+                        wait
+                    }
+                    Err(error) => {
+                        tracing::warn!("the certificate is not renewed: {error}");
+                        RETRY
+                    }
+                };
+            }
+        };
+        Ok((config, renew))
+    }
 }
 
 /// Accepts the certificate of a server if it carries evidence that is genuine, made for
@@ -233,6 +280,7 @@ impl AttestedCertificate {
 pub struct AttestedVerifier {
     policy: Policy,
     provider: Arc<CryptoProvider>,
+    accepted: Mutex<Option<Verified>>,
 }
 
 impl AttestedVerifier {
@@ -240,16 +288,25 @@ impl AttestedVerifier {
         Self {
             policy,
             provider: provider(),
+            accepted: Mutex::new(None),
         }
     }
 
     /// For a client that connects to such servers only.
-    pub fn client_config(self) -> Result<ClientConfig> {
+    pub fn client_config(self: Arc<Self>) -> Result<ClientConfig> {
         Ok(ClientConfig::builder_with_provider(self.provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(self))
+            .with_custom_certificate_verifier(self)
             .with_no_client_auth())
+    }
+
+    /// The evidence of the last server that was accepted: what it says beyond the policy.
+    pub fn accepted(&self) -> Option<Verified> {
+        self.accepted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Checks `certificate` at `now`, apart from its name.
@@ -283,8 +340,10 @@ impl ServerCertVerifier for AttestedVerifier {
         now: UnixTime,
     ) -> std::result::Result<ServerCertVerified, rustls::Error> {
         rustls::client::verify_server_name(&ParsedCertificate::try_from(certificate)?, name)?;
-        self.verify(certificate, UNIX_EPOCH + Duration::from_secs(now.as_secs()))
+        let verified = self
+            .verify(certificate, UNIX_EPOCH + Duration::from_secs(now.as_secs()))
             .map_err(|e| rustls::Error::General(e.to_string()))?;
+        *self.accepted.lock().unwrap_or_else(|e| e.into_inner()) = Some(verified);
         Ok(ServerCertVerified::assertion())
     }
 
@@ -342,12 +401,13 @@ mod tests {
         verifier: AttestedVerifier,
         name: &str,
         now: SystemTime,
-    ) -> eyre::Result<()> {
+    ) -> eyre::Result<Arc<AttestedVerifier>> {
+        let verifier = Arc::new(verifier);
         let config =
             ClientConfig::builder_with_details(verifier.provider.clone(), Arc::new(At(now)))
                 .with_protocol_versions(&[&rustls::version::TLS13])?
                 .dangerous()
-                .with_custom_certificate_verifier(Arc::new(verifier))
+                .with_custom_certificate_verifier(verifier.clone())
                 .with_no_client_auth();
         let mut client = ClientConnection::new(Arc::new(config), name.to_string().try_into()?)?;
         let mut server = ServerConnection::new(Arc::new(certificate.server_config()?))?;
@@ -371,7 +431,7 @@ mod tests {
                 client.process_new_packets()?;
             }
         }
-        Ok(())
+        Ok(verifier)
     }
 
     fn anyone() -> AttestedVerifier {
@@ -454,7 +514,8 @@ mod tests {
             },
         };
         let accepted = || AttestedVerifier::new(policy.clone());
-        connect(&certificate, accepted(), NAME, now)?;
+        let verifier = connect(&certificate, accepted(), NAME, now)?;
+        assert!(verifier.accepted().is_some());
 
         // Another name, a time out of its dates.
         assert!(connect(&certificate, accepted(), "other.test", now).is_err());
@@ -495,11 +556,31 @@ mod tests {
             .push(rcgen::DnType::CommonName, NAME);
         params.not_before = time::OffsetDateTime::from_unix_timestamp(read.not_before)?;
         params.not_after = time::OffsetDateTime::from_unix_timestamp(read.not_after)?;
-        let extension = rcgen::CustomExtension::from_oid_content(EVIDENCE_OID, evidence);
+        let extension = rcgen::CustomExtension::from_oid_content(EVIDENCE_OID, evidence.clone());
         params.custom_extensions.push(extension);
         let stolen = params.self_signed(&KeyPair::generate()?)?;
         let refused = accepted().verify(stolen.der(), now);
         assert!(matches!(refused, Err(Error::Binding)));
+
+        // Renewed at half of its validity: another certificate takes the first one's place.
+        let replayed = Replayed(postcard::from_bytes(&evidence)?);
+        tokio::time::pause();
+        let (mut config, renew) = AttestedCertificate::renewing(NAME, 2 * HOUR, &replayed).await?;
+        let first = config.borrow().clone();
+        tokio::select! {
+            () = renew => {}
+            changed = config.changed() => changed?,
+        }
+        assert!(!Arc::ptr_eq(&first, &config.borrow()));
         Ok(())
+    }
+
+    /// Gives the same evidence whatever it is asked for.
+    struct Replayed(Written);
+
+    impl Attester for Replayed {
+        async fn attest(&self, _: [u8; 64]) -> Result<Written> {
+            Ok(self.0.clone())
+        }
     }
 }

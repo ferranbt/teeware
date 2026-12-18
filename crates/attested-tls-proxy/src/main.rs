@@ -12,7 +12,7 @@
 
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use clap::Parser;
 use rustls::pki_types::ServerName;
@@ -22,9 +22,6 @@ use tokio::io::copy_bidirectional;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
-
-/// How long after a certificate could not be renewed it is tried again.
-const RETRY: Duration = Duration::from_secs(60);
 
 #[derive(Parser)]
 #[command(about = "A tunnel to a TEE, attested TLS between its two ends")]
@@ -165,16 +162,9 @@ async fn forward(
     }
 }
 
-/// A configuration with a new certificate, and how long until it is to be renewed.
-async fn issue(name: &str, validity: Duration) -> eyre::Result<(Arc<ServerConfig>, Duration)> {
-    let certificate = AttestedCertificate::issue(name, validity, &KernelReport::new()?).await?;
-    let left = certificate.expires.duration_since(SystemTime::now());
-    let wait = (left.unwrap_or_default() / 2).max(RETRY);
-    Ok((Arc::new(certificate.server_config()?), wait))
-}
-
 #[tokio::main]
 async fn main() -> eyre::Result<()> {
+    tracing_subscriber::fmt().init();
     match Command::parse() {
         Command::Server {
             listen,
@@ -183,23 +173,8 @@ async fn main() -> eyre::Result<()> {
             validity_hours,
         } => {
             let validity = Duration::from_secs(validity_hours * 3600);
-            let (first, mut wait) = issue(&name, validity).await?;
-            let (renewed, config) = watch::channel(first);
-            let renew = async {
-                loop {
-                    tokio::time::sleep(wait).await;
-                    wait = match issue(&name, validity).await {
-                        Ok((config, wait)) => {
-                            renewed.send_replace(config);
-                            wait
-                        }
-                        Err(error) => {
-                            eprintln!("the certificate is not renewed: {error}");
-                            RETRY
-                        }
-                    };
-                }
-            };
+            let attester = KernelReport::new()?;
+            let (config, renew) = AttestedCertificate::renewing(&name, validity, &attester).await?;
             let listener = TcpListener::bind(&listen).await?;
             tokio::select! {
                 served = serve(listener, upstream, config) => served,
@@ -216,7 +191,7 @@ async fn main() -> eyre::Result<()> {
                 .rsplit_once(':')
                 .map_or(server.as_str(), |(host, _)| host);
             let name = ServerName::try_from(name.unwrap_or(host.to_string()))?;
-            let verifier = AttestedVerifier::new(policy(&expect));
+            let verifier = Arc::new(AttestedVerifier::new(policy(&expect)));
             let config = Arc::new(verifier.client_config()?);
             forward(TcpListener::bind(&listen).await?, server, name, config).await
         }

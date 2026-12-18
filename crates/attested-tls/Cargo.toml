@@ -23,9 +23,11 @@ teeware-tsm-configfs.workspace = true
 teeware-tss-client.workspace = true
 thiserror.workspace = true
 time = "0.3"
+tokio = { version = "1", features = ["sync", "time"] }
+tracing.workspace = true
 x509-parser = { version = "0.17.0", features = ["verify"] }
 
 [dev-dependencies]
 eyre = "0.6"
 teeware-test-support.workspace = true
-tokio = { version = "1", features = ["macros", "rt"] }
+tokio = { version = "1", features = ["macros", "rt", "test-util"] }
